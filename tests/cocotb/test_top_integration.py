@@ -193,6 +193,30 @@ async def cocotb_top_boot_buttons_and_tmds(dut):
     assert ((int(dut.led_n.value) >> 5) & 1) == 0, "LED5 did not illuminate when RF Amp enabled!"
     assert phy.transceiver_mode == 1, "RX streaming mode dropped after button controls!"
 
+    # Regression: Rapid back-to-back S1 (CH+) presses while first SET_FREQ is still in flight over EP0!
+    # F2 (5760) -> press 1 -> F3 (5780) -> immediate press 2 -> F4 (5800 MHz -> LO 5797.5 MHz)
+    await press_button(0)  # Starts SET_FREQ for F3 (takes hundreds of ulpi_clk cycles)
+    await press_button(0)  # Immediately advances ch_sel to F4 while F3 transfer is STILL in flight!
+    for _ in range(12_000):
+        await RisingEdge(dut.ulpi_clk)
+        if phy.lo_freq_mhz == 5797:
+            break
+    assert phy.lo_freq_mhz == 5797 and phy.lo_freq_hz_rem == 500_000, (
+        f"DROPPED RAPID PRESS BUG: Rapid double-tap S1 (F2->F3->F4) desynced HackRF LO from OSD! "
+        f"Expected 5797.5 MHz, got {phy.lo_freq_mhz}.{phy.lo_freq_hz_rem}"
+    )
+
+    # Regression: Rapid double-tap S4 (RF Amp Toggle: 1 -> 0 -> 1) while first AMP_ENABLE(0) is in flight!
+    await press_button(3)  # Starts AMP_ENABLE(0)
+    await press_button(3)  # Immediately toggles amp_enable back to 1 while AMP_ENABLE(0) is in flight!
+    for _ in range(12_000):
+        await RisingEdge(dut.ulpi_clk)
+    assert phy.amp_enable == 1 and ((int(dut.led_n.value) >> 5) & 1) == 0, (
+        f"DROPPED RAPID AMP BUG: Rapid double-tap S4 desynced HackRF amp_enable={phy.amp_enable} "
+        f"from LED5={((int(dut.led_n.value) >> 5) & 1)}!"
+    )
+    assert phy.transceiver_mode == 1, "RX streaming mode dropped after rapid button controls!"
+
 
 def test_top_integration():
     run_cocotb_test(
