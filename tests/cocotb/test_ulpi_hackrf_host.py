@@ -94,9 +94,10 @@ def usb_crc16(payload: bytes) -> int:
 class BehavioralUSB3317HackRF:
     """Cycle-accurate USB3317 ULPI PHY (with real RESETB CLKOUT gating) + Stateful Mock HackRF One."""
 
-    def __init__(self, dut, *, inject_stress: bool = True):
+    def __init__(self, dut, *, inject_stress: bool = True, suppress_first_chirp_k: bool = False):
         self.dut = dut
         self.inject_stress = inject_stress
+        self.suppress_first_chirp_k = suppress_first_chirp_k
         self.cycle = 0
 
         # ULPI registers
@@ -484,7 +485,13 @@ class BehavioralUSB3317HackRF:
                     self.phy_state = "ATTACHED_WAIT_SE0"
             elif self.phy_state == "DEVICE_CHIRP_K":
                 self.state_timer += 1
-                if self.state_timer == 10:
+                if self.suppress_first_chirp_k:
+                    # Simulate cable unplug / non-HS device right after HS Reset SE0 begins:
+                    # LineState stays SE0 (0) forever until Host times out T_DRST and writes FUNC_CTRL=0x45!
+                    if self.state_timer == 1:
+                        self.linestate = 0
+                        self._queue_rxcmd(self.linestate)
+                elif self.state_timer == 10:
                     self.linestate = 2  # Device Chirp K
                     self._queue_rxcmd(self.linestate)
                 elif self.state_timer == 70:
@@ -549,7 +556,8 @@ class BehavioralUSB3317HackRF:
                                 opmode = (val >> 3) & 0x3
                                 if xcvr == 1 and term == 1 and opmode == 0:
                                     self.func_fs_write_cycles.append(self.cycle)
-                                if self.phy_state == "DISCONNECTED_WAIT_FS" and xcvr == 1 and term == 1 and opmode == 0:
+                                if self.phy_state in ("DISCONNECTED_WAIT_FS", "DEVICE_CHIRP_K") and xcvr == 1 and term == 1 and opmode == 0:
+                                    self.suppress_first_chirp_k = False
                                     self.phy_state = "WAIT_ATTACH"
                                     self.state_timer = 0
                                 elif self.phy_state == "ATTACHED_WAIT_SE0" and xcvr == 0 and term == 0 and opmode == 2:
@@ -893,6 +901,122 @@ async def test_host_disconnect_during_txs_stp_race(dut):
         f"phy_state={phy.phy_state}, hs={int(dut.hs_connected.value)}, ready={int(dut.hackrf_ready.value)}, "
         f"pkts={int(dut.rx_pkt_count.value)}"
     )
+
+
+@cocotb.test()
+async def test_hs_reset_chirp_k_timeout_recovery(dut):
+    """Regression: Missing Device Chirp-K during HS Reset must time out at T_DRST, NOT deadlock in ST_WAIT_CHIRP_K."""
+    cocotb.start_soon(Clock(dut.ref_clk, 37.038, unit="ns").start())
+    phy = BehavioralUSB3317HackRF(dut, inject_stress=False, suppress_first_chirp_k=True)
+    cocotb.start_soon(phy.run())
+
+    dut.rst_n.value = 0
+    dut.ch_freq_mhz.value = 5658
+    dut.tune_req.value = 0
+    dut.amp_enable.value = 0
+    dut.amp_req.value = 0
+    dut.agc_lna_db.value = 24
+    dut.agc_vga_db.value = 20
+    dut.agc_req.value = 0
+
+    for _ in range(10):
+        await RisingEdge(dut.ref_clk)
+    dut.rst_n.value = 1
+
+    for _ in range(200):
+        await RisingEdge(dut.ref_clk)
+        if dut.ulpi_rst.value.is_resolvable and int(dut.ulpi_rst.value) == 1:
+            break
+    else:
+        raise AssertionError("ulpi_rst never released!")
+
+    # Wait for first HS Reset to time out (missing Device Chirp-K), write FUNC_CTRL=0x45,
+    # re-attach as a real HS HackRF, and complete full enumeration + EP1 IN streaming!
+    for _ in range(35_000):
+        await RisingEdge(dut.ulpi_clk)
+        if int(dut.hackrf_ready.value) == 1 and int(dut.rx_pkt_count.value) >= 2:
+            break
+    else:
+        raise AssertionError(
+            f"DEADLOCK: Host stuck in state={int(dut.state.value)} (phy_state={phy.phy_state}) "
+            f"when Device Chirp-K never arrived during HS Reset!"
+        )
+
+    assert len(phy.func_fs_write_cycles) >= 2, (
+        f"Expected second FUNC_CTRL=0x45 write after Chirp-K timeout, saw {phy.func_fs_write_cycles}"
+    )
+    assert len(phy.post_chirp_se0_gaps) >= 1 and 60 <= phy.post_chirp_se0_gaps[-1] <= 80, (
+        f"Post-timeout HS bring-up violated post-chirp SE0 gap: {phy.post_chirp_se0_gaps}"
+    )
+
+
+@cocotb.test()
+async def test_host_disconnect_during_post_chirp_se0(dut):
+    """Regression: HostDisconnect during ST_POST_CHIRP_SE0 (before hs_connected==1) must abort cleanly & re-enumerate."""
+    cocotb.start_soon(Clock(dut.ref_clk, 37.038, unit="ns").start())
+    phy = BehavioralUSB3317HackRF(dut, inject_stress=False)
+    cocotb.start_soon(phy.run())
+
+    dut.rst_n.value = 0
+    dut.ch_freq_mhz.value = 5658
+    dut.tune_req.value = 0
+    dut.amp_enable.value = 0
+    dut.amp_req.value = 0
+    dut.agc_lna_db.value = 24
+    dut.agc_vga_db.value = 20
+    dut.agc_req.value = 0
+
+    for _ in range(10):
+        await RisingEdge(dut.ref_clk)
+    dut.rst_n.value = 1
+
+    for _ in range(200):
+        await RisingEdge(dut.ref_clk)
+        if dut.ulpi_rst.value.is_resolvable and int(dut.ulpi_rst.value) == 1:
+            break
+    else:
+        raise AssertionError("ulpi_rst never released!")
+
+    # Wait until FSM enters ST_POST_CHIRP_SE0 (state == 8, hs_connected == 0)
+    for _ in range(10_000):
+        await RisingEdge(dut.ulpi_clk)
+        await ReadOnly()
+        if int(dut.state.value) == 8 and int(dut.hs_connected.value) == 0:
+            break
+    else:
+        raise AssertionError(
+            f"Never entered ST_POST_CHIRP_SE0 (state=8); current state={int(dut.state.value)}"
+        )
+
+    # Yank cable mid-ST_POST_CHIRP_SE0 (queue real ULPI HostDisconnect RXCMD!)
+    disc_cycle = phy.cycle
+    phy.trigger_disconnect_and_reattach(queue_rxcmd=True)
+
+    # Host must NEVER enter HS normal / assert hs_connected=1 before writing FUNC_CTRL=0x45!
+    saw_fs_recovery = False
+    for _ in range(500):
+        await RisingEdge(dut.ulpi_clk)
+        if any(c > disc_cycle for c in phy.func_fs_write_cycles):
+            saw_fs_recovery = True
+            break
+        assert int(dut.hs_connected.value) == 0, (
+            "BUG: Host ignored HostDisconnect during ST_POST_CHIRP_SE0 and falsely asserted hs_connected=1!"
+        )
+    assert saw_fs_recovery, (
+        f"BUG: Host failed to abort ST_POST_CHIRP_SE0 and write FUNC_CTRL=0x45 after HostDisconnect "
+        f"(state={int(dut.state.value)}, hs_connected={int(dut.hs_connected.value)})!"
+    )
+
+    # Verify full clean re-enumeration & EP1 IN streaming after re-attach!
+    for _ in range(30_000):
+        await RisingEdge(dut.ulpi_clk)
+        if int(dut.hackrf_ready.value) == 1 and int(dut.rx_pkt_count.value) >= 2:
+            break
+    else:
+        raise AssertionError(
+            f"Failed to re-enumerate after mid-SE0 HostDisconnect: state={int(dut.state.value)}, "
+            f"phy_state={phy.phy_state}, hs={int(dut.hs_connected.value)}, ready={int(dut.hackrf_ready.value)}"
+        )
 
 
 def test_ulpi_hackrf_host():
