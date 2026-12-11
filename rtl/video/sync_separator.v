@@ -87,9 +87,17 @@ module sync_separator (
     reg [4:0]   lock_conf;
     reg         got_sync_line;
 
-    // 2-stage pipelined HSYNC phase nudge (captures err_q4 on hit, applies nudge next sample)
-    reg                nudge_pend;
+    // 3-stage pipelined HSYNC phase nudge (breaks carry-chain critical path for >70 MHz ulpi_clk)
+    //   Stage 3A: capture err_q4 on hsync_cand -> nudge_s1_v, nudge_err_q4
+    //   Stage 3B: precompute in_gate & wrapped deltas (+0, +h_per, -h_per) -> nudge_s2_*
+    //   Stage 3C: single parallel add + sign-bit mux into h_phase_q4
+    reg                nudge_s1_v;
     reg signed [14:0]  nudge_err_q4;
+    reg                nudge_s2_v;
+    reg                nudge_s2_in_gate;
+    reg signed [15:0]  nudge_s2_delta;
+    reg signed [15:0]  nudge_s2_delta_plus;
+    reg signed [15:0]  nudge_s2_delta_minus;
 
     // VSYNC refractory and NTSC/PAL voting
     reg [9:0]   lines_since_vsync;
@@ -107,10 +115,20 @@ module sync_separator (
     wire [13:0] h_phase_step = h_phase_q4 + 14'd16;
     wire        h_wrap       = (h_phase_step >= h_period_q4);
 
-    // Stage 3B: Registered phase-error gate & nudge computation
-    wire [14:0]        abs_err_r      = nudge_err_q4[14] ? (-nudge_err_q4) : nudge_err_q4;
-    wire signed [14:0] corr_step_r    = nudge_err_q4 >>> 2;
-    wire signed [14:0] phase_nudged_r = $signed({1'b0, h_phase_step}) - corr_step_r;
+    // Stage 3B: Registered phase-error gate & precomputed delta candidates (zero h_phase_q4 dependency)
+    wire               s1_in_gate       = (nudge_err_q4 >= -15'sd560) && (nudge_err_q4 <= 15'sd560);
+    wire signed [15:0] s1_corr_s16      = $signed({nudge_err_q4[14], (nudge_err_q4 >>> 2)});
+    wire signed [15:0] s1_delta_s16     = 16'sd16 - s1_corr_s16;
+    wire signed [15:0] h_per_s16        = $signed({2'b00, h_period_q4});
+
+    // Stage 3C: Single-adder parallel wrap into h_phase_q4
+    wire signed [15:0] h_phase_s16      = $signed({2'b00, h_phase_q4});
+    wire signed [15:0] phase_nudged_s16 = h_phase_s16 + nudge_s2_delta;
+    wire signed [15:0] phase_plus_s16   = h_phase_s16 + nudge_s2_delta_plus;
+    wire signed [15:0] phase_minus_s16  = h_phase_s16 + nudge_s2_delta_minus;
+    wire [13:0]        phase_wrapped_u14 = phase_nudged_s16[15]  ? phase_plus_s16[13:0]  :
+                                          (!phase_minus_s16[15]) ? phase_minus_s16[13:0] :
+                                                                   phase_nudged_s16[13:0];
 
     // Back-porch measurement window (samples 60..75 = 6.0..7.5 us after flywheel HSYNC)
     wire [9:0]  h_samp       = h_phase_q4[13:4];
@@ -140,11 +158,16 @@ module sync_separator (
             sync_low_cnt      <= 9'd0;
             hsync_cand_fired  <= 1'b0;
             vsync_cand_fired  <= 1'b0;
-            h_phase_q4        <= 14'd0;
-            lock_conf         <= 5'd0;
-            got_sync_line     <= 1'b0;
-            nudge_pend        <= 1'b0;
-            nudge_err_q4      <= 15'sd0;
+            h_phase_q4           <= 14'd0;
+            lock_conf            <= 5'd0;
+            got_sync_line        <= 1'b0;
+            nudge_s1_v           <= 1'b0;
+            nudge_err_q4         <= 15'sd0;
+            nudge_s2_v           <= 1'b0;
+            nudge_s2_in_gate     <= 1'b0;
+            nudge_s2_delta       <= 16'sd0;
+            nudge_s2_delta_plus  <= 16'sd0;
+            nudge_s2_delta_minus <= 16'sd0;
             sync_locked       <= 1'b0;
             is_pal            <= 1'b0;
             line_num          <= 10'd0;
@@ -227,45 +250,45 @@ module sync_separator (
                     h_phase_q4 <= h_phase_step;
                 end
 
-                // Stage 3B: Apply pipelined HSYNC phase nudge captured on previous sample
-                if (nudge_pend) begin
-                    nudge_pend <= 1'b0;
+                // Stage 3C: Apply single-adder wrapped HSYNC phase nudge
+                if (nudge_s2_v) begin
+                    nudge_s2_v <= 1'b0;
                     if (!sync_locked) begin
-                        if (abs_err_r <= 15'd560) begin
+                        if (nudge_s2_in_gate) begin
                             got_sync_line <= 1'b1;
                             if (lock_conf < 5'd31)
                                 lock_conf <= lock_conf + 5'd1;
                             if (lock_conf >= 5'd11)
                                 sync_locked <= 1'b1;
-                            if (phase_nudged_r < 15'sd0)
-                                h_phase_q4 <= phase_nudged_r[13:0] + h_period_q4;
-                            else if (phase_nudged_r >= h_per_s15)
-                                h_phase_q4 <= phase_nudged_r[13:0] - h_period_q4;
-                            else
-                                h_phase_q4 <= phase_nudged_r[13:0];
+                            h_phase_q4 <= phase_wrapped_u14;
                         end else begin
-                            h_phase_q4 <= H_TARGET_Q4[13:0] + 14'd16;
+                            h_phase_q4 <= H_TARGET_Q4[13:0] + 14'd32;
                             lock_conf  <= 5'd1;
                         end
                     end else begin
-                        if (abs_err_r <= 15'd560) begin
+                        if (nudge_s2_in_gate) begin
                             got_sync_line <= 1'b1;
                             if (lock_conf < 5'd31)
                                 lock_conf <= lock_conf + 5'd1;
-                            if (phase_nudged_r < 15'sd0)
-                                h_phase_q4 <= phase_nudged_r[13:0] + h_period_q4;
-                            else if (phase_nudged_r >= h_per_s15)
-                                h_phase_q4 <= phase_nudged_r[13:0] - h_period_q4;
-                            else
-                                h_phase_q4 <= phase_nudged_r[13:0];
+                            h_phase_q4 <= phase_wrapped_u14;
                         end
                     end
+                end
+
+                // Stage 3B: Precompute gate and wrapped phase deltas (off h_phase_q4 feedback path)
+                if (nudge_s1_v) begin
+                    nudge_s1_v           <= 1'b0;
+                    nudge_s2_v           <= 1'b1;
+                    nudge_s2_in_gate     <= s1_in_gate;
+                    nudge_s2_delta       <= s1_delta_s16;
+                    nudge_s2_delta_plus  <= s1_delta_s16 + h_per_s16;
+                    nudge_s2_delta_minus <= s1_delta_s16 - h_per_s16;
                 end
 
                 // Stage 3A: Qualified HSYNC candidate (sync low lasted 20 consecutive samples = 2.0 us)
                 if (raw_sync && sync_low_cnt == 9'd20 && !hsync_cand_fired) begin
                     hsync_cand_fired <= 1'b1;
-                    nudge_pend       <= 1'b1;
+                    nudge_s1_v       <= 1'b1;
                     nudge_err_q4     <= err_q4;
                 end
 
