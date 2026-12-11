@@ -21,7 +21,7 @@ module async_iq_fifo #(
     output reg  [DATA_BITS-1:0] rd_data,
     output reg                  rd_valid,
     output wire                 rd_empty,
-    output wire [ADDR_BITS:0]   rd_level
+    output reg  [ADDR_BITS:0]   rd_level
 );
     localparam integer DEPTH = (1 << ADDR_BITS);
 
@@ -89,7 +89,6 @@ module async_iq_fifo #(
     endfunction
 
     wire [ADDR_BITS:0] wr_bin_in_rd = gray2bin(wr_gray_sync2);
-    assign rd_level = wr_bin_in_rd - rd_bin;
 
     // Dedicated reset-free BSRAM read port (guarantees Gowin SDPB inference)
     always @(posedge rd_clk) begin
@@ -105,9 +104,12 @@ module async_iq_fifo #(
             wr_gray_sync1 <= {(ADDR_BITS+1){1'b0}};
             wr_gray_sync2 <= {(ADDR_BITS+1){1'b0}};
             rd_valid      <= 1'b0;
+            rd_level      <= {(ADDR_BITS+1){1'b0}};
         end else begin
             wr_gray_sync1 <= wr_gray;
             wr_gray_sync2 <= wr_gray_sync1;
+            // Register fill level (breaks gray2bin -> sub -> comparator -> rd_bin critical path)
+            rd_level      <= wr_bin_in_rd - rd_bin_next;
             if (rd_en && !rd_empty) begin
                 rd_valid <= 1'b1;
                 rd_bin   <= rd_bin_next;

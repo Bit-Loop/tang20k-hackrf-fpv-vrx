@@ -4,12 +4,17 @@
 // Target SDR: Great Scott Gadgets HackRF One (VID=0x1d50, PID=0x6089)
 //
 // Features:
-//   - USB3317 active-low RESETB bringup, OTG_CTRL DpPulldown/DmPulldown host
-//     configuration, FS/HS device attach detection, USB 2.0 HS Reset + Chirp
-//     K/J handshake, and FUNC_CTRL HS normal mode (Xcvr=00, Term=0, OpMode=00).
-//   - Exact 125 us microframe SOF scheduler (7,500 cycles @ 60 MHz).
+//   - Always-on ref_clk (27 MHz) USB3317 active-low RESETB pulse generator
+//     (avoids silicon deadlock since USB3317 stops ulpi_clk while RESETB=0).
+//   - OTG_CTRL DpPulldown/DmPulldown + VBUS enable, FS/HS attach detection,
+//     full USB 2.0 §7.1.7.5 HS Reset (>= RESET_HOLD_CYCLES) + Device Chirp-K +
+//     single unbroken NOPID Host Chirp K-J-K-J-K-J (zero STP/SE0 gaps), and
+//     FUNC_CTRL HS normal mode (Xcvr=00, Term=0, OpMode=00).
+//   - Unbroken 125 us microframe SOF scheduler (7,500 cycles @ 60 MHz) serviced
+//     across enumeration, EP0 NAK retries, and live EP1 IN bulk streaming.
 //   - Deterministic HackRF EP0 enumeration & libhackrf vendor control transfers
-//     with DATA0/DATA1 toggling, CRC5/CRC16 generation, and NAK/NYET retries:
+//     with VID=0x1d50/PID=0x6089 verification, DATA0/DATA1 toggling, TX+RX
+//     CRC5/CRC16 verification, and spec-compliant USB 2.0 HS NAK/NYET handling:
 //       * GET_DESCRIPTOR(Device), SET_ADDRESS(1), SET_CONFIGURATION(1)
 //       * SAMPLE_RATE_SET (20 MSPS, bRequest=6, 0x40)
 //       * BASEBAND_FILTER_BANDWIDTH_SET (15 MHz, bRequest=7, 0x40)
@@ -19,23 +24,24 @@
 //       * SET_FREQ (bRequest=16, 0x40, F_LO = F_CH - 2.5 MHz = -Fs/8 offset)
 //       * SET_TRANSCEIVER_MODE (bRequest=1, 0x40, wValue=1 RX)
 //   - Continuous 512-byte EP1 IN bulk streaming outputting signed int8 (I, Q)
-//     pairs, cleanly interleaving live EP0 AGC gain updates, channel re-tunes,
-//     and RF amp toggles between bulk packets without dropping RX mode.
+//     pairs with RX CRC16 + RxError validation, duplicate-toggle filtering,
+//     HostDisconnect recovery, and glitch-free mid-stream EP0 interleaving.
 // =============================================================================
 `timescale 1ns / 1ps
 
 module usb_ulpi_host_hackrf #(
-    parameter integer PHY_RST_CYCLES      = 120,     // 2 us active-low USB3317 reset
-    parameter integer RESET_HOLD_CYCLES   = 600_000, // 10 ms USB HS reset window (overridden in sim)
-    parameter integer CHIRP_K_MIN_CYCLES  = 60_000,  // 1 ms Device Chirp-K qualification
-    parameter integer CHIRP_SYM_CYCLES    = 3_000,   // 50 us Host Chirp K/J symbol length
-    parameter integer SOF_PERIOD_CYCLES   = 7_500    // 125 us microframe SOF at 60 MHz
+    parameter integer PHY_RST_CYCLES      = 2_700,   // 100 us active-low USB3317 RESETB @ 27 MHz ref_clk
+    parameter integer RESET_HOLD_CYCLES   = 600_000, // 10 ms USB 2.0 T_DRST @ 60 MHz (overridden in sim)
+    parameter integer CHIRP_K_MIN_CYCLES  = 60_000,  // 1 ms Device Chirp-K qualification @ 60 MHz
+    parameter integer CHIRP_SYM_CYCLES    = 3_000,   // 50 us Host Chirp K/J symbol length @ 60 MHz
+    parameter integer SOF_PERIOD_CYCLES   = 7_500    // 125 us microframe SOF @ 60 MHz
 ) (
-    input  wire        ulpi_clk,
-    input  wire        rst_n,
+    input  wire        ref_clk,          // Always-on 27 MHz reference clock (drives ulpi_rst!)
+    input  wire        ulpi_clk,         // 60 MHz ULPI CLKOUT from USB3317
+    input  wire        rst_n,            // Active-low async global reset
 
     // ULPI PHY Interface
-    output reg         ulpi_rst,         // Active-low RESETB to USB3317
+    output reg         ulpi_rst,         // Active-low RESETB to USB3317 (driven in ref_clk domain)
     input  wire        ulpi_dir,
     input  wire        ulpi_nxt,
     output reg         ulpi_stp,
@@ -69,6 +75,35 @@ module usb_ulpi_host_hackrf #(
     output reg  [15:0] rx_pkt_count,
     output reg  [15:0] sof_count
 );
+
+    // =========================================================================
+    // 0. Always-On ref_clk Domain: USB3317 Active-Low RESETB Generator
+    //    CRITICAL: USB3317 stops/tri-states CLKOUT (ulpi_clk) while RESETB=0,
+    //    so ulpi_rst MUST be timed off the independent 27 MHz crystal clock!
+    // =========================================================================
+    reg [15:0] phy_rst_cnt;
+
+    always @(posedge ref_clk or negedge rst_n) begin
+        if (!rst_n) begin
+            phy_rst_cnt <= 16'd0;
+            ulpi_rst    <= 1'b0;
+        end else if (phy_rst_cnt >= (PHY_RST_CYCLES - 1)) begin
+            ulpi_rst    <= 1'b1;
+        end else begin
+            phy_rst_cnt <= phy_rst_cnt + 16'd1;
+            ulpi_rst    <= 1'b0;
+        end
+    end
+
+    // Synchronize ulpi_rst release into ulpi_clk domain
+    reg [1:0] ulpi_rst_sync;
+    always @(posedge ulpi_clk or negedge rst_n) begin
+        if (!rst_n)
+            ulpi_rst_sync <= 2'b00;
+        else
+            ulpi_rst_sync <= {ulpi_rst_sync[0], ulpi_rst};
+    end
+    wire phy_rst_released = ulpi_rst_sync[1];
 
     // =========================================================================
     // USB PID Constants (4-bit lower nibble)
@@ -139,73 +174,125 @@ module usb_ulpi_host_hackrf #(
     endfunction
 
     // =========================================================================
-    // ULPI Bus Turnaround & RXCMD / USB Packet Receiver
+    // ULPI Bus Turnaround & RXCMD / USB Packet Receiver (with RX CRC16 Check)
     // =========================================================================
     reg       dir_d;
     wire      turnaround = ulpi_dir ^ dir_d;
     assign    ulpi_data_oe = ~ulpi_dir & ~dir_d;
 
-    reg [1:0] linestate;
-    reg       rx_active;
-    reg       rx_pkt_done;
-    reg [3:0] rx_pid4;
-    reg       rx_pid_valid;
+    reg [1:0]  linestate;
+    reg        rx_active;
+    reg        rx_pkt_done;
+    reg        rx_err_seen;
+    reg        host_disc_pulse;
+    reg [3:0]  rx_pid4;
+    reg        rx_pid_valid;
     reg [10:0] rx_byte_cnt;
-    reg [7:0] rx_pipe0, rx_pipe1; // 2-byte pipeline strips trailing CRC16 cleanly
-    reg       rx_iq_en;           // High when receiving EP1 IN bulk DATA packet
-    reg       rx_is_q_byte;
+    reg [15:0] rx_crc16;
+    reg [7:0]  rx_pipe0, rx_pipe1; // 2-byte pipeline strips trailing CRC16 cleanly
+    reg        rx_iq_en;           // High when receiving EP1 IN bulk DATA packet
+    reg        rx_desc_en;         // High when receiving GET_DESCRIPTOR(Device)
+    reg        rx_is_q_byte;
     reg signed [7:0] rx_i_hold;
+
+    // Device Descriptor VID/PID capture registers (HackRF One: VID=0x1d50, PID=0x6089)
+    reg [7:0]  desc_b8, desc_b9, desc_b10, desc_b11;
+    wire       vid_pid_ok = ({desc_b9, desc_b8} == 16'h1D50) && ({desc_b11, desc_b10} == 16'h6089);
+
+    // USB 2.0 CRC16 receiver residue for any valid DATA packet (payload + 2B CRC16) is 16'h800D
+    wire       rx_crc_ok = (rx_byte_cnt >= 11'd3) && (rx_crc16 == 16'h800D);
+
+    reg        ep1_toggle;
+    wire [3:0] ep1_expected_pid = ep1_toggle ? PID_DATA1 : PID_DATA0;
 
     always @(posedge ulpi_clk or negedge rst_n) begin
         if (!rst_n) begin
-            dir_d        <= 1'b0;
-            linestate    <= 2'b00;
-            rx_active    <= 1'b0;
-            rx_pkt_done  <= 1'b0;
-            rx_pid4      <= 4'h0;
-            rx_pid_valid <= 1'b0;
-            rx_byte_cnt  <= 11'd0;
-            rx_pipe0     <= 8'd0;
-            rx_pipe1     <= 8'd0;
-            rx_is_q_byte <= 1'b0;
-            rx_i_hold    <= 8'sd0;
-            iq_i         <= 8'sd0;
-            iq_q         <= 8'sd0;
-            iq_valid     <= 1'b0;
+            dir_d           <= 1'b0;
+            linestate       <= 2'b00;
+            rx_active       <= 1'b0;
+            rx_pkt_done     <= 1'b0;
+            rx_err_seen     <= 1'b0;
+            host_disc_pulse <= 1'b0;
+            rx_pid4         <= 4'h0;
+            rx_pid_valid    <= 1'b0;
+            rx_byte_cnt     <= 11'd0;
+            rx_crc16        <= 16'hFFFF;
+            rx_pipe0        <= 8'd0;
+            rx_pipe1        <= 8'd0;
+            rx_is_q_byte    <= 1'b0;
+            rx_i_hold       <= 8'sd0;
+            desc_b8         <= 8'd0;
+            desc_b9         <= 8'd0;
+            desc_b10        <= 8'd0;
+            desc_b11        <= 8'd0;
+            iq_i            <= 8'sd0;
+            iq_q            <= 8'sd0;
+            iq_valid        <= 1'b0;
         end else begin
-            dir_d       <= ulpi_dir;
-            rx_pkt_done <= 1'b0;
-            iq_valid    <= 1'b0;
+            dir_d           <= ulpi_dir;
+            rx_pkt_done     <= 1'b0;
+            host_disc_pulse <= 1'b0;
+            iq_valid        <= 1'b0;
 
             if (ulpi_dir && !turnaround) begin
                 if (!ulpi_nxt) begin
-                    // RXCMD byte
+                    // RXCMD byte: [1:0]=LineState, [3:2]=VbusState, [5:4]=RxEvent
                     linestate <= ulpi_data_i[1:0];
-                    if (ulpi_data_i[5:4] == 2'b01) begin
-                        if (!rx_active) begin
-                            rx_active    <= 1'b1;
-                            rx_byte_cnt  <= 11'd0;
-                            rx_pid_valid <= 1'b0;
-                            rx_is_q_byte <= 1'b0;
+                    case (ulpi_data_i[5:4])
+                        2'b01: begin // RxActive=1, RxError=0
+                            if (!rx_active) begin
+                                rx_active    <= 1'b1;
+                                rx_err_seen  <= 1'b0;
+                                rx_byte_cnt  <= 11'd0;
+                                rx_pid_valid <= 1'b0;
+                                rx_crc16     <= 16'hFFFF;
+                                rx_is_q_byte <= 1'b0;
+                            end
                         end
-                    end else begin
-                        if (rx_active) begin
-                            rx_active   <= 1'b0;
-                            rx_pkt_done <= 1'b1;
+                        2'b11: begin // RxActive=1, RxError=1
+                            rx_err_seen <= 1'b1;
                         end
-                    end
+                        2'b10: begin // HostDisconnect!
+                            host_disc_pulse <= 1'b1;
+                            if (rx_active) begin
+                                rx_active   <= 1'b0;
+                                rx_err_seen <= 1'b1;
+                                rx_pkt_done <= 1'b1;
+                            end
+                        end
+                        default: begin // 2'b00: Idle / EOP
+                            if (rx_active) begin
+                                rx_active   <= 1'b0;
+                                rx_pkt_done <= 1'b1;
+                            end
+                        end
+                    endcase
                 end else begin
                     // USB RX Packet Data Byte
                     if (rx_byte_cnt == 11'd0) begin
                         rx_pid4      <= ulpi_data_i[3:0];
                         rx_pid_valid <= (ulpi_data_i[7:4] == ~ulpi_data_i[3:0]);
+                        rx_crc16     <= 16'hFFFF;
                     end else begin
+                        rx_crc16 <= crc16_step(rx_crc16, ulpi_data_i);
                         rx_pipe0 <= ulpi_data_i;
                         rx_pipe1 <= rx_pipe0;
-                        // Once 3 bytes after PID have arrived, rx_pipe1 holds payload[0..N-1],
-                        // automatically excluding the final 2 CRC16 bytes!
+
+                        // Capture HackRF Device Descriptor VID (bytes 8..9) & PID (bytes 10..11)
+                        if (rx_desc_en && rx_pid_valid && (rx_pid4 == PID_DATA1 || rx_pid4 == PID_DATA0)) begin
+                            case (rx_byte_cnt)
+                                11'd9:  desc_b8  <= ulpi_data_i;
+                                11'd10: desc_b9  <= ulpi_data_i;
+                                11'd11: desc_b10 <= ulpi_data_i;
+                                11'd12: desc_b11 <= ulpi_data_i;
+                                default: ;
+                            endcase
+                        end
+
+                        // Stream EP1 IN IQ pairs ONLY when DATA0/DATA1 toggle matches expected!
+                        // (Completely blocks duplicate-toggle packets right at PID byte 0.)
                         if (rx_byte_cnt >= 11'd3 && rx_iq_en &&
-                            rx_pid_valid && (rx_pid4 == PID_DATA0 || rx_pid4 == PID_DATA1)) begin
+                            rx_pid_valid && (rx_pid4 == ep1_expected_pid)) begin
                             if (!rx_is_q_byte) begin
                                 rx_i_hold    <= $signed(rx_pipe1);
                                 rx_is_q_byte <= 1'b1;
@@ -261,10 +348,28 @@ module usb_ulpi_host_hackrf #(
     end
 
     // =========================================================================
+    // USB 2.0 HS Bus Reset Duration Timer (T_DRST >= RESET_HOLD_CYCLES = 10 ms)
+    // =========================================================================
+    reg        reset_timer_run;
+    reg [19:0] reset_timer;
+    wire       reset_hold_met = (reset_timer >= RESET_HOLD_CYCLES[19:0]);
+
+    always @(posedge ulpi_clk or negedge rst_n) begin
+        if (!rst_n) begin
+            reset_timer <= 20'd0;
+        end else if (!reset_timer_run) begin
+            reset_timer <= 20'd0;
+        end else if (!reset_hold_met) begin
+            reset_timer <= reset_timer + 20'd1;
+        end
+    end
+
+    // =========================================================================
     // Low-Level ULPI TX Engine
     // Operations:
     //   TX_OP_REGW  : Write ULPI register (tx_reg_addr, tx_reg_val)
-    //   TX_OP_CHIRP : Send NOPID burst of tx_chirp_len copies of tx_chirp_byte
+    //   TX_OP_CHIRP : Single unbroken NOPID stream alternating K (0x00) / J (0xFF)
+    //                 every CHIRP_SYM_CYCLES bytes until >= 6 symbols AND T_DRST met!
     //   TX_OP_TOK   : Send Token/SOF packet (tx_pid4, tx_tok_field11)
     //   TX_OP_HSHK  : Send Handshake packet (tx_pid4, 0 payload)
     //   TX_OP_DATA  : Send DATA0/DATA1 packet (tx_pid4, tx_data_len, tx_buf[0..7])
@@ -290,26 +395,28 @@ module usb_ulpi_host_hackrf #(
 
     reg [5:0]  tx_reg_addr;
     reg [7:0]  tx_reg_val;
-    reg [7:0]  tx_chirp_byte;
-    reg [15:0] tx_chirp_len;
     reg [3:0]  tx_pid4;
     reg [10:0] tx_tok_field11;
     reg [3:0]  tx_data_len;
     reg [7:0]  tx_buf [0:7];
 
     reg [15:0] tx_idx;
+    reg        chirp_is_j;
+    reg [3:0]  chirp_sym_cnt;
     reg [15:0] tx_crc16;
-    wire [4:0] tx_tok_crc5 = calc_crc5(tx_tok_field11);
+    wire [4:0]  tx_tok_crc5  = calc_crc5(tx_tok_field11);
     wire [15:0] tx_crc16_fin = crc16_finish(tx_crc16);
 
     always @(posedge ulpi_clk or negedge rst_n) begin
         if (!rst_n) begin
-            tx_state    <= TXS_IDLE;
-            tx_done     <= 1'b0;
-            ulpi_stp    <= 1'b0;
-            ulpi_data_o <= 8'h00;
-            tx_idx      <= 16'd0;
-            tx_crc16    <= 16'hFFFF;
+            tx_state      <= TXS_IDLE;
+            tx_done       <= 1'b0;
+            ulpi_stp      <= 1'b0;
+            ulpi_data_o   <= 8'h00;
+            tx_idx        <= 16'd0;
+            chirp_is_j    <= 1'b0;
+            chirp_sym_cnt <= 4'd0;
+            tx_crc16      <= 16'hFFFF;
         end else begin
             tx_done  <= 1'b0;
             ulpi_stp <= 1'b0;
@@ -318,8 +425,10 @@ module usb_ulpi_host_hackrf #(
                 TXS_IDLE: begin
                     ulpi_data_o <= 8'h00;
                     if (tx_start && !ulpi_dir && !dir_d) begin
-                        tx_idx   <= 16'd0;
-                        tx_crc16 <= 16'hFFFF;
+                        tx_idx        <= 16'd0;
+                        chirp_is_j    <= 1'b0; // Start Host Chirp with K (0x00)
+                        chirp_sym_cnt <= 4'd0;
+                        tx_crc16      <= 16'hFFFF;
                         case (tx_op_req)
                             TX_OP_REGW:  ulpi_data_o <= {2'b10, tx_reg_addr};
                             TX_OP_CHIRP: ulpi_data_o <= {4'b0100, PID_NOPID};
@@ -334,7 +443,6 @@ module usb_ulpi_host_hackrf #(
 
                 TXS_CMD: begin
                     if (ulpi_dir) begin
-                        // PHY preempted bus (e.g. RXCMD); wait and re-issue TXCMD
                         ulpi_data_o <= 8'h00;
                         tx_state    <= TXS_IDLE;
                     end else if (ulpi_nxt) begin
@@ -344,7 +452,8 @@ module usb_ulpi_host_hackrf #(
                                 tx_state    <= TXS_BODY;
                             end
                             TX_OP_CHIRP: begin
-                                ulpi_data_o <= tx_chirp_byte;
+                                // Byte 0 of first Host Chirp K (0x00)
+                                ulpi_data_o <= 8'h00;
                                 tx_idx      <= 16'd1;
                                 tx_state    <= TXS_BODY;
                             end
@@ -375,7 +484,10 @@ module usb_ulpi_host_hackrf #(
                 end
 
                 TXS_BODY: begin
-                    if (ulpi_nxt) begin
+                    if (ulpi_dir) begin
+                        ulpi_data_o <= 8'h00;
+                        tx_state    <= TXS_IDLE;
+                    end else if (ulpi_nxt) begin
                         case (tx_op_req)
                             TX_OP_REGW: begin
                                 ulpi_data_o <= 8'h00;
@@ -383,12 +495,23 @@ module usb_ulpi_host_hackrf #(
                                 tx_state    <= TXS_STP;
                             end
                             TX_OP_CHIRP: begin
-                                if (tx_idx >= tx_chirp_len) begin
-                                    ulpi_data_o <= 8'h00;
-                                    ulpi_stp    <= 1'b1;
-                                    tx_state    <= TXS_STP;
+                                // Single continuous NOPID stream: K(0x00) <-> J(0xFF) with ZERO STP gaps!
+                                if (tx_idx >= CHIRP_SYM_CYCLES[15:0]) begin
+                                    if (chirp_is_j && (chirp_sym_cnt >= 4'd5) && reset_hold_met) begin
+                                        // >= 3 K-J pairs completed (ending on J) AND T_DRST met -> single STP!
+                                        ulpi_data_o <= 8'h00;
+                                        ulpi_stp    <= 1'b1;
+                                        tx_state    <= TXS_STP;
+                                    end else begin
+                                        // Seamlessly flip K <-> J on the very next byte (no SE0 break!)
+                                        chirp_is_j  <= ~chirp_is_j;
+                                        ulpi_data_o <= chirp_is_j ? 8'h00 : 8'hFF;
+                                        tx_idx      <= 16'd1;
+                                        if (chirp_sym_cnt < 4'd15)
+                                            chirp_sym_cnt <= chirp_sym_cnt + 4'd1;
+                                    end
                                 end else begin
-                                    ulpi_data_o <= tx_chirp_byte;
+                                    ulpi_data_o <= chirp_is_j ? 8'hFF : 8'h00;
                                     tx_idx      <= tx_idx + 16'd1;
                                 end
                             end
@@ -418,14 +541,20 @@ module usb_ulpi_host_hackrf #(
                 end
 
                 TXS_CRC0: begin
-                    if (ulpi_nxt) begin
+                    if (ulpi_dir) begin
+                        ulpi_data_o <= 8'h00;
+                        tx_state    <= TXS_IDLE;
+                    end else if (ulpi_nxt) begin
                         ulpi_data_o <= tx_crc16_fin[15:8];
                         tx_state    <= TXS_CRC1;
                     end
                 end
 
                 TXS_CRC1: begin
-                    if (ulpi_nxt) begin
+                    if (ulpi_dir) begin
+                        ulpi_data_o <= 8'h00;
+                        tx_state    <= TXS_IDLE;
+                    end else if (ulpi_nxt) begin
                         ulpi_data_o <= 8'h00;
                         ulpi_stp    <= 1'b1;
                         tx_state    <= TXS_STP;
@@ -468,7 +597,7 @@ module usb_ulpi_host_hackrf #(
             amp_pend          <= 1'b0;
             amp_en_latched    <= 1'b0;
         end else begin
-            if (clr_agc_pend)
+            if (clr_agc_pend || !hs_connected)
                 agc_pend <= 1'b0;
             else if (agc_req && hackrf_ready && !agc_pend) begin
                 agc_pend        <= 1'b1;
@@ -476,14 +605,14 @@ module usb_ulpi_host_hackrf #(
                 agc_vga_latched <= agc_vga_db;
             end
 
-            if (clr_tune_pend)
+            if (clr_tune_pend || !hs_connected)
                 tune_pend <= 1'b0;
             else if (tune_req && hackrf_ready && !tune_pend) begin
                 tune_pend         <= 1'b1;
                 tune_freq_latched <= ch_freq_mhz;
             end
 
-            if (clr_amp_pend)
+            if (clr_amp_pend || !hs_connected)
                 amp_pend <= 1'b0;
             else if (amp_req && hackrf_ready && !amp_pend) begin
                 amp_pend       <= 1'b1;
@@ -495,16 +624,15 @@ module usb_ulpi_host_hackrf #(
     // =========================================================================
     // Main Host Controller + HackRF Enumeration + Streaming FSM
     // =========================================================================
-    localparam [5:0] ST_PHY_RST          = 6'd0;
-    localparam [5:0] ST_WAIT_PHY_READY   = 6'd1;
-    localparam [5:0] ST_WR_OTG           = 6'd2;
-    localparam [5:0] ST_WR_FUNC_FS       = 6'd3;
-    localparam [5:0] ST_WAIT_ATTACH      = 6'd4;
-    localparam [5:0] ST_WR_FUNC_HS_RST   = 6'd5;
-    localparam [5:0] ST_WAIT_CHIRP_K     = 6'd6;
-    localparam [5:0] ST_WAIT_CHIRP_K_END = 6'd7;
-    localparam [5:0] ST_HOST_CHIRP       = 6'd8;
-    localparam [5:0] ST_WR_FUNC_HS_NORM  = 6'd9;
+    localparam [5:0] ST_WAIT_PHY_READY   = 6'd0;
+    localparam [5:0] ST_WR_OTG           = 6'd1;
+    localparam [5:0] ST_WR_FUNC_FS       = 6'd2;
+    localparam [5:0] ST_WAIT_ATTACH      = 6'd3;
+    localparam [5:0] ST_WR_FUNC_HS_RST   = 6'd4;
+    localparam [5:0] ST_WAIT_CHIRP_K     = 6'd5;
+    localparam [5:0] ST_WAIT_CHIRP_K_END = 6'd6;
+    localparam [5:0] ST_HOST_CHIRP       = 6'd7;
+    localparam [5:0] ST_WR_FUNC_HS_NORM  = 6'd8;
 
     // Control transfer sub-states
     localparam [5:0] ST_CTRL_LOAD        = 6'd10;
@@ -548,11 +676,10 @@ module usb_ulpi_host_hackrf #(
 
     reg [5:0]  state;
     reg [5:0]  retry_target_state;
+    reg [5:0]  sof_return_state;
     reg [3:0]  cmd_id;
     reg [19:0] timer;
-    reg [2:0]  chirp_idx;
     reg [6:0]  dev_addr;
-    reg        ep1_toggle;
 
     // Control transfer descriptor registers
     reg [7:0]  c_setup [0:7];
@@ -577,37 +704,36 @@ module usb_ulpi_host_hackrf #(
 
     always @(posedge ulpi_clk or negedge rst_n) begin
         if (!rst_n) begin
-            state            <= ST_PHY_RST;
+            state              <= ST_WAIT_PHY_READY;
             retry_target_state <= ST_SCHED;
-            cmd_id           <= CMD_GET_DESC;
-            timer            <= 20'd0;
-            chirp_idx        <= 3'd0;
-            dev_addr         <= 7'd0;
-            ep1_toggle       <= 1'b0;
-            ulpi_rst         <= 1'b0;
-            hs_connected     <= 1'b0;
-            hackrf_ready     <= 1'b0;
-            streaming_active <= 1'b0;
-            rx_pkt_count     <= 16'd0;
-            rx_iq_en         <= 1'b0;
-            tx_op_req        <= TX_OP_NONE;
-            tx_start         <= 1'b0;
-            tx_reg_addr      <= 6'd0;
-            tx_reg_val       <= 8'd0;
-            tx_chirp_byte    <= 8'd0;
-            tx_chirp_len     <= 16'd0;
-            tx_pid4          <= 4'd0;
-            tx_tok_field11   <= 11'd0;
-            tx_data_len      <= 4'd0;
-            sof_sent_pulse   <= 1'b0;
-            agc_ack          <= 1'b0;
-            tune_ack         <= 1'b0;
-            amp_ack          <= 1'b0;
-            clr_agc_pend     <= 1'b0;
-            clr_tune_pend    <= 1'b0;
-            clr_amp_pend     <= 1'b0;
-            c_is_in          <= 1'b0;
-            c_wlen           <= 8'd0;
+            sof_return_state   <= ST_CTRL_LOAD;
+            cmd_id             <= CMD_GET_DESC;
+            timer              <= 20'd0;
+            dev_addr           <= 7'd0;
+            ep1_toggle         <= 1'b0;
+            reset_timer_run    <= 1'b0;
+            hs_connected       <= 1'b0;
+            hackrf_ready       <= 1'b0;
+            streaming_active   <= 1'b0;
+            rx_pkt_count       <= 16'd0;
+            rx_iq_en           <= 1'b0;
+            rx_desc_en         <= 1'b0;
+            tx_op_req          <= TX_OP_NONE;
+            tx_start           <= 1'b0;
+            tx_reg_addr        <= 6'd0;
+            tx_reg_val         <= 8'd0;
+            tx_pid4            <= 4'd0;
+            tx_tok_field11     <= 11'd0;
+            tx_data_len        <= 4'd0;
+            sof_sent_pulse     <= 1'b0;
+            agc_ack            <= 1'b0;
+            tune_ack           <= 1'b0;
+            amp_ack            <= 1'b0;
+            clr_agc_pend       <= 1'b0;
+            clr_tune_pend      <= 1'b0;
+            clr_amp_pend       <= 1'b0;
+            c_is_in            <= 1'b0;
+            c_wlen             <= 8'd0;
         end else begin
             tx_start       <= 1'b0;
             sof_sent_pulse <= 1'b0;
@@ -618,24 +744,30 @@ module usb_ulpi_host_hackrf #(
             clr_tune_pend  <= 1'b0;
             clr_amp_pend   <= 1'b0;
 
-            case (state)
+            // Global USB HostDisconnect handler (RXCMD[5:4] == 2'b10) -> automatic re-enumeration!
+            if (hs_connected && host_disc_pulse) begin
+                hs_connected     <= 1'b0;
+                hackrf_ready     <= 1'b0;
+                streaming_active <= 1'b0;
+                rx_iq_en         <= 1'b0;
+                rx_desc_en       <= 1'b0;
+                reset_timer_run  <= 1'b0;
+                dev_addr         <= 7'd0;
+                ep1_toggle       <= 1'b0;
+                cmd_id           <= CMD_GET_DESC;
+                timer            <= 20'd0;
+                tx_op_req        <= TX_OP_REGW;
+                tx_reg_addr      <= ULPI_REG_FUNC_CTRL;
+                tx_reg_val       <= 8'h45; // Return to FS attach detection
+                tx_start         <= 1'b1;
+                state            <= ST_WR_FUNC_FS;
+            end else case (state)
                 // -------------------------------------------------------------
                 // ULPI PHY Bring-Up & USB 2.0 High-Speed Chirp Handshake
                 // -------------------------------------------------------------
-                ST_PHY_RST: begin
-                    ulpi_rst <= 1'b0;
-                    if (timer >= (PHY_RST_CYCLES - 1)) begin
-                        ulpi_rst <= 1'b1;
-                        timer    <= 20'd0;
-                        state    <= ST_WAIT_PHY_READY;
-                    end else begin
-                        timer <= timer + 20'd1;
-                    end
-                end
-
                 ST_WAIT_PHY_READY: begin
-                    ulpi_rst <= 1'b1;
-                    if (!ulpi_dir && !dir_d) begin
+                    reset_timer_run <= 1'b0;
+                    if (phy_rst_released && !ulpi_dir && !dir_d) begin
                         if (timer >= 20'd8) begin
                             timer       <= 20'd0;
                             tx_op_req   <= TX_OP_REGW;
@@ -693,8 +825,9 @@ module usb_ulpi_host_hackrf #(
 
                 ST_WR_FUNC_HS_RST: begin
                     if (tx_done) begin
-                        timer <= 20'd0;
-                        state <= ST_WAIT_CHIRP_K;
+                        reset_timer_run <= 1'b1; // Start T_DRST >= RESET_HOLD_CYCLES timer
+                        timer           <= 20'd0;
+                        state           <= ST_WAIT_CHIRP_K;
                     end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
@@ -716,33 +849,23 @@ module usb_ulpi_host_hackrf #(
 
                 ST_WAIT_CHIRP_K_END: begin
                     if (linestate == 2'b00) begin
-                        // Start Host alternating Chirp K-J-K-J-K-J (6 symbols)
-                        chirp_idx     <= 3'd0;
-                        tx_op_req     <= TX_OP_CHIRP;
-                        tx_chirp_byte <= 8'h00; // K
-                        tx_chirp_len  <= CHIRP_SYM_CYCLES[15:0];
-                        tx_start      <= 1'b1;
-                        state         <= ST_HOST_CHIRP;
+                        // Launch SINGLE unbroken NOPID Host Chirp K-J-K-J-K-J stream!
+                        tx_op_req <= TX_OP_CHIRP;
+                        tx_start  <= 1'b1;
+                        state     <= ST_HOST_CHIRP;
                     end
                 end
 
                 ST_HOST_CHIRP: begin
                     if (tx_done) begin
-                        if (chirp_idx >= 3'd5) begin
-                            // Switch PHY to USB 2.0 High-Speed Normal Mode:
-                            // SuspendM=1, OpMode=00, TermSelect=0, XcvrSelect=00 -> 8'h40
-                            tx_op_req   <= TX_OP_REGW;
-                            tx_reg_addr <= ULPI_REG_FUNC_CTRL;
-                            tx_reg_val  <= 8'h40;
-                            tx_start    <= 1'b1;
-                            state       <= ST_WR_FUNC_HS_NORM;
-                        end else begin
-                            chirp_idx     <= chirp_idx + 3'd1;
-                            tx_op_req     <= TX_OP_CHIRP;
-                            tx_chirp_byte <= chirp_idx[0] ? 8'h00 : 8'hFF; // Alternate K (00) / J (FF)
-                            tx_chirp_len  <= CHIRP_SYM_CYCLES[15:0];
-                            tx_start      <= 1'b1;
-                        end
+                        // Entire continuous K-J-K-J-K-J + T_DRST reset finished -> HS Normal Mode!
+                        // SuspendM=1, OpMode=00, TermSelect=0, XcvrSelect=00 -> 8'h40
+                        reset_timer_run <= 1'b0;
+                        tx_op_req       <= TX_OP_REGW;
+                        tx_reg_addr     <= ULPI_REG_FUNC_CTRL;
+                        tx_reg_val      <= 8'h40;
+                        tx_start        <= 1'b1;
+                        state           <= ST_WR_FUNC_HS_NORM;
                     end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
@@ -750,16 +873,17 @@ module usb_ulpi_host_hackrf #(
 
                 ST_WR_FUNC_HS_NORM: begin
                     if (tx_done) begin
-                        hs_connected <= 1'b1;
-                        dev_addr     <= 7'd0;
-                        cmd_id       <= CMD_GET_DESC;
+                        hs_connected     <= 1'b1;
+                        dev_addr         <= 7'd0;
+                        cmd_id           <= CMD_GET_DESC;
                         // Emit initial microframe SOF immediately upon HS entry
-                        tx_op_req      <= TX_OP_TOK;
-                        tx_pid4        <= PID_SOF;
-                        tx_tok_field11 <= 11'd0;
-                        tx_start       <= 1'b1;
-                        sof_sent_pulse <= 1'b1;
-                        state          <= ST_SEND_SOF;
+                        tx_op_req        <= TX_OP_TOK;
+                        tx_pid4          <= PID_SOF;
+                        tx_tok_field11   <= 11'd0;
+                        tx_start         <= 1'b1;
+                        sof_sent_pulse   <= 1'b1;
+                        sof_return_state <= ST_CTRL_LOAD;
+                        state            <= ST_SEND_SOF;
                     end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
@@ -769,8 +893,8 @@ module usb_ulpi_host_hackrf #(
                 // EP0 Control Transfer Builder & Sequencer
                 // -------------------------------------------------------------
                 ST_CTRL_LOAD: begin
-                    rx_iq_en <= 1'b0;
-                    // Default zero OUT payload
+                    rx_iq_en   <= 1'b0;
+                    rx_desc_en <= (cmd_id == CMD_GET_DESC);
                     c_odata[0] <= 8'd0; c_odata[1] <= 8'd0; c_odata[2] <= 8'd0; c_odata[3] <= 8'd0;
                     c_odata[4] <= 8'd0; c_odata[5] <= 8'd0; c_odata[6] <= 8'd0; c_odata[7] <= 8'd0;
 
@@ -820,9 +944,9 @@ module usb_ulpi_host_hackrf #(
                             c_is_in <= 1'b0; c_wlen <= 8'd0;
                         end
                         CMD_AMP_INIT, CMD_LIVE_AMP: begin
-                            // AMP_ENABLE (bRequest=17=0x11, 0x40, wValue=amp_en)
+                            // AMP_ENABLE (bRequest=17=0x11, 0x40, wValue=cur_amp_en; boots OFF=0)
                             c_setup[0] <= 8'h40; c_setup[1] <= 8'h11;
-                            c_setup[2] <= {7'd0, (cmd_id == CMD_AMP_INIT) ? 1'b0 : cur_amp_en};
+                            c_setup[2] <= {7'd0, cur_amp_en};
                             c_setup[3] <= 8'h00;
                             c_setup[4] <= 8'h00; c_setup[5] <= 8'h00;
                             c_setup[6] <= 8'h00; c_setup[7] <= 8'h00;
@@ -901,16 +1025,14 @@ module usb_ulpi_host_hackrf #(
 
                 ST_CTRL_SETUP_ACK: begin
                     if (rx_pkt_done) begin
-                        if (rx_pid_valid && rx_pid4 == PID_ACK) begin
+                        if (!rx_err_seen && rx_pid_valid && rx_pid4 == PID_ACK) begin
                             if (c_wlen > 8'd0) begin
-                                // Enter DATA stage
                                 tx_op_req      <= TX_OP_TOK;
                                 tx_pid4        <= c_is_in ? PID_IN : PID_OUT;
                                 tx_tok_field11 <= {4'd0, dev_addr};
                                 tx_start       <= 1'b1;
                                 state          <= ST_CTRL_DATA_TOK;
                             end else begin
-                                // No DATA stage -> STATUS stage (IN 0-byte DATA1)
                                 tx_op_req      <= TX_OP_TOK;
                                 tx_pid4        <= PID_IN;
                                 tx_tok_field11 <= {4'd0, dev_addr};
@@ -918,17 +1040,18 @@ module usb_ulpi_host_hackrf #(
                                 state          <= ST_CTRL_STAT_TOK;
                             end
                         end else begin
-                            // Retry SETUP
                             timer              <= 20'd0;
                             retry_target_state <= ST_CTRL_LOAD;
                             state              <= ST_CTRL_RETRY_WAIT;
                         end
-                    end else if (timer >= 20'd400) begin
-                        timer              <= 20'd0;
-                        retry_target_state <= ST_CTRL_LOAD;
-                        state              <= ST_CTRL_RETRY_WAIT;
-                    end else begin
-                        timer <= timer + 20'd1;
+                    end else if (!rx_active) begin
+                        if (timer >= 20'd400) begin
+                            timer              <= 20'd0;
+                            retry_target_state <= ST_CTRL_LOAD;
+                            state              <= ST_CTRL_RETRY_WAIT;
+                        end else begin
+                            timer <= timer + 20'd1;
+                        end
                     end
                 end
 
@@ -965,44 +1088,50 @@ module usb_ulpi_host_hackrf #(
                 ST_CTRL_DATA_WAIT: begin
                     if (rx_pkt_done) begin
                         if (c_is_in) begin
-                            if (rx_pid_valid && (rx_pid4 == PID_DATA1 || rx_pid4 == PID_DATA0)) begin
-                                // Send ACK for Control-IN DATA
+                            if (!rx_err_seen && rx_pid_valid && rx_crc_ok &&
+                                (rx_pid4 == PID_DATA1 || rx_pid4 == PID_DATA0)) begin
+                                // Valid Control-IN DATA -> send ACK
                                 tx_op_req <= TX_OP_HSHK;
                                 tx_pid4   <= PID_ACK;
                                 tx_start  <= 1'b1;
                                 state     <= ST_CTRL_DATA_ACK;
                             end else begin
-                                // NAK / error -> retry IN token
+                                // NAK / CRC error -> retry IN token (no ACK!)
                                 timer              <= 20'd0;
                                 retry_target_state <= ST_CTRL_DATA_TOK;
                                 state              <= ST_CTRL_RETRY_WAIT;
                             end
                         end else begin
-                            if (rx_pid_valid && rx_pid4 == PID_ACK) begin
-                                // Proceed to Control-OUT STATUS stage (IN 0-byte DATA1)
+                            // USB 2.0 HS §8.5.1: On single-packet Control-OUT DATA1 (<= 8 bytes),
+                            // BOTH ACK and NYET mean the device ACCEPTED DATA1 -> proceed to STATUS IN!
+                            // Only NAK/error retries OUT+DATA1.
+                            if (!rx_err_seen && rx_pid_valid &&
+                                (rx_pid4 == PID_ACK || rx_pid4 == PID_NYET)) begin
                                 tx_op_req      <= TX_OP_TOK;
                                 tx_pid4        <= PID_IN;
                                 tx_tok_field11 <= {4'd0, dev_addr};
                                 tx_start       <= 1'b1;
                                 state          <= ST_CTRL_STAT_TOK;
                             end else begin
-                                // NAK / NYET -> retry OUT DATA1
                                 timer              <= 20'd0;
                                 retry_target_state <= ST_CTRL_DATA_TOK;
                                 state              <= ST_CTRL_RETRY_WAIT;
                             end
                         end
-                    end else if (timer >= 20'd400) begin
-                        timer              <= 20'd0;
-                        retry_target_state <= ST_CTRL_DATA_TOK;
-                        state              <= ST_CTRL_RETRY_WAIT;
-                    end else begin
-                        timer <= timer + 20'd1;
+                    end else if (!rx_active) begin
+                        if (timer >= 20'd400) begin
+                            timer              <= 20'd0;
+                            retry_target_state <= ST_CTRL_DATA_TOK;
+                            state              <= ST_CTRL_RETRY_WAIT;
+                        end else begin
+                            timer <= timer + 20'd1;
+                        end
                     end
                 end
 
                 ST_CTRL_DATA_ACK: begin
                     if (tx_done) begin
+                        rx_desc_en     <= 1'b0;
                         // Proceed to Control-IN STATUS stage (OUT 0-byte DATA1)
                         tx_op_req      <= TX_OP_TOK;
                         tx_pid4        <= PID_OUT;
@@ -1017,14 +1146,12 @@ module usb_ulpi_host_hackrf #(
                 ST_CTRL_STAT_TOK: begin
                     if (tx_done) begin
                         if (c_is_in && c_wlen > 8'd0) begin
-                            // Control-IN status stage: send 0-byte DATA1
                             tx_op_req   <= TX_OP_DATA;
                             tx_pid4     <= PID_DATA1;
                             tx_data_len <= 4'd0;
                             tx_start    <= 1'b1;
                             state       <= ST_CTRL_STAT_OUT;
                         end else begin
-                            // Control-OUT status stage: await 0-byte DATA1
                             timer <= 20'd0;
                             state <= ST_CTRL_STAT_WAIT;
                         end
@@ -1045,7 +1172,8 @@ module usb_ulpi_host_hackrf #(
                 ST_CTRL_STAT_WAIT: begin
                     if (rx_pkt_done) begin
                         if (c_is_in && c_wlen > 8'd0) begin
-                            if (rx_pid_valid && rx_pid4 == PID_ACK) begin
+                            if (!rx_err_seen && rx_pid_valid &&
+                                (rx_pid4 == PID_ACK || rx_pid4 == PID_NYET)) begin
                                 state <= ST_CTRL_DONE;
                             end else begin
                                 timer              <= 20'd0;
@@ -1053,7 +1181,8 @@ module usb_ulpi_host_hackrf #(
                                 state              <= ST_CTRL_RETRY_WAIT;
                             end
                         end else begin
-                            if (rx_pid_valid && (rx_pid4 == PID_DATA1 || rx_pid4 == PID_DATA0)) begin
+                            if (!rx_err_seen && rx_pid_valid && rx_crc_ok &&
+                                (rx_pid4 == PID_DATA1 || rx_pid4 == PID_DATA0)) begin
                                 tx_op_req <= TX_OP_HSHK;
                                 tx_pid4   <= PID_ACK;
                                 tx_start  <= 1'b1;
@@ -1064,12 +1193,14 @@ module usb_ulpi_host_hackrf #(
                                 state              <= ST_CTRL_RETRY_WAIT;
                             end
                         end
-                    end else if (timer >= 20'd400) begin
-                        timer              <= 20'd0;
-                        retry_target_state <= ST_CTRL_STAT_TOK;
-                        state              <= ST_CTRL_RETRY_WAIT;
-                    end else begin
-                        timer <= timer + 20'd1;
+                    end else if (!rx_active) begin
+                        if (timer >= 20'd400) begin
+                            timer              <= 20'd0;
+                            retry_target_state <= ST_CTRL_STAT_TOK;
+                            state              <= ST_CTRL_RETRY_WAIT;
+                        end else begin
+                            timer <= timer + 20'd1;
+                        end
                     end
                 end
 
@@ -1082,9 +1213,17 @@ module usb_ulpi_host_hackrf #(
                 end
 
                 ST_CTRL_RETRY_WAIT: begin
-                    if (timer >= 20'd16) begin
+                    // Always service microframe SOF even during multi-millisecond EP0 NAK storms!
+                    if (sof_due && !ulpi_dir && !dir_d) begin
+                        tx_op_req        <= TX_OP_TOK;
+                        tx_pid4          <= PID_SOF;
+                        tx_tok_field11   <= uframe_cnt[13:3];
+                        tx_start         <= 1'b1;
+                        sof_sent_pulse   <= 1'b1;
+                        sof_return_state <= ST_CTRL_RETRY_WAIT;
+                        state            <= ST_SEND_SOF;
+                    end else if (timer >= 20'd16) begin
                         timer <= 20'd0;
-                        // Re-issue token for retry target
                         if (retry_target_state == ST_CTRL_DATA_TOK) begin
                             tx_op_req      <= TX_OP_TOK;
                             tx_pid4        <= c_is_in ? PID_IN : PID_OUT;
@@ -1103,58 +1242,82 @@ module usb_ulpi_host_hackrf #(
                 end
 
                 ST_CTRL_DONE: begin
-                    case (cmd_id)
-                        CMD_GET_DESC:    begin cmd_id <= CMD_SET_ADDR;    state <= ST_CTRL_LOAD; end
-                        CMD_SET_ADDR:    begin dev_addr <= 7'd1; cmd_id <= CMD_SET_CFG; state <= ST_CTRL_LOAD; end
-                        CMD_SET_CFG:     begin cmd_id <= CMD_SAMPLE_RATE; state <= ST_CTRL_LOAD; end
-                        CMD_SAMPLE_RATE: begin cmd_id <= CMD_FILTER_BW;   state <= ST_CTRL_LOAD; end
-                        CMD_FILTER_BW:   begin cmd_id <= CMD_AMP_INIT;    state <= ST_CTRL_LOAD; end
-                        CMD_AMP_INIT:    begin cmd_id <= CMD_LNA_INIT;    state <= ST_CTRL_LOAD; end
-                        CMD_LNA_INIT:    begin cmd_id <= CMD_VGA_INIT;    state <= ST_CTRL_LOAD; end
-                        CMD_VGA_INIT:    begin cmd_id <= CMD_FREQ_INIT;   state <= ST_CTRL_LOAD; end
-                        CMD_FREQ_INIT:   begin cmd_id <= CMD_RX_MODE;     state <= ST_CTRL_LOAD; end
-                        CMD_RX_MODE: begin
-                            hackrf_ready <= 1'b1;
-                            ep1_toggle   <= 1'b0;
-                            state        <= ST_SCHED;
-                        end
-                        CMD_LIVE_LNA: begin
-                            // Follow live LNA update immediately with live VGA update
-                            cmd_id <= CMD_LIVE_VGA;
-                            state  <= ST_CTRL_LOAD;
-                        end
-                        CMD_LIVE_VGA: begin
-                            agc_ack      <= 1'b1;
-                            clr_agc_pend <= 1'b1;
-                            state        <= ST_SCHED;
-                        end
-                        CMD_LIVE_FREQ: begin
-                            tune_ack      <= 1'b1;
-                            clr_tune_pend <= 1'b1;
-                            state         <= ST_SCHED;
-                        end
-                        CMD_LIVE_AMP: begin
-                            amp_ack      <= 1'b1;
-                            clr_amp_pend <= 1'b1;
-                            state        <= ST_SCHED;
-                        end
-                        default: state <= ST_SCHED;
-                    endcase
+                    rx_desc_en <= 1'b0;
+                    // Service microframe SOF cleanly between consecutive EP0 commands!
+                    if (sof_due && !ulpi_dir && !dir_d) begin
+                        tx_op_req        <= TX_OP_TOK;
+                        tx_pid4          <= PID_SOF;
+                        tx_tok_field11   <= uframe_cnt[13:3];
+                        tx_start         <= 1'b1;
+                        sof_sent_pulse   <= 1'b1;
+                        sof_return_state <= ST_CTRL_DONE;
+                        state            <= ST_SEND_SOF;
+                    end else begin
+                        case (cmd_id)
+                            CMD_GET_DESC: begin
+                                // Require HackRF One VID=0x1d50, PID=0x6089 before enumerating!
+                                if (vid_pid_ok) begin
+                                    cmd_id <= CMD_SET_ADDR;
+                                    state  <= ST_CTRL_LOAD;
+                                end else begin
+                                    timer              <= 20'd0;
+                                    retry_target_state <= ST_CTRL_LOAD;
+                                    state              <= ST_CTRL_RETRY_WAIT;
+                                end
+                            end
+                            CMD_SET_ADDR:    begin dev_addr <= 7'd1; cmd_id <= CMD_SET_CFG; state <= ST_CTRL_LOAD; end
+                            CMD_SET_CFG:     begin cmd_id <= CMD_SAMPLE_RATE; state <= ST_CTRL_LOAD; end
+                            CMD_SAMPLE_RATE: begin cmd_id <= CMD_FILTER_BW;   state <= ST_CTRL_LOAD; end
+                            CMD_FILTER_BW:   begin cmd_id <= CMD_AMP_INIT;    state <= ST_CTRL_LOAD; end
+                            CMD_AMP_INIT:    begin cmd_id <= CMD_LNA_INIT;    state <= ST_CTRL_LOAD; end
+                            CMD_LNA_INIT:    begin cmd_id <= CMD_VGA_INIT;    state <= ST_CTRL_LOAD; end
+                            CMD_VGA_INIT:    begin cmd_id <= CMD_FREQ_INIT;   state <= ST_CTRL_LOAD; end
+                            CMD_FREQ_INIT:   begin cmd_id <= CMD_RX_MODE;     state <= ST_CTRL_LOAD; end
+                            CMD_RX_MODE: begin
+                                hackrf_ready <= 1'b1;
+                                ep1_toggle   <= 1'b0;
+                                state        <= ST_SCHED;
+                            end
+                            CMD_LIVE_LNA: begin
+                                // Follow live LNA update immediately with live VGA update
+                                cmd_id <= CMD_LIVE_VGA;
+                                state  <= ST_CTRL_LOAD;
+                            end
+                            CMD_LIVE_VGA: begin
+                                agc_ack      <= 1'b1;
+                                clr_agc_pend <= 1'b1;
+                                state        <= ST_SCHED;
+                            end
+                            CMD_LIVE_FREQ: begin
+                                tune_ack      <= 1'b1;
+                                clr_tune_pend <= 1'b1;
+                                state         <= ST_SCHED;
+                            end
+                            CMD_LIVE_AMP: begin
+                                amp_ack      <= 1'b1;
+                                clr_amp_pend <= 1'b1;
+                                state        <= ST_SCHED;
+                            end
+                            default: state <= ST_SCHED;
+                        endcase
+                    end
                 end
 
                 // -------------------------------------------------------------
                 // Live Scheduler: SOF > Interleaved EP0 AGC/Tune/Amp > EP1 IN
                 // -------------------------------------------------------------
                 ST_SCHED: begin
-                    rx_iq_en <= 1'b0;
+                    rx_iq_en   <= 1'b0;
+                    rx_desc_en <= 1'b0;
                     if (!ulpi_dir && !dir_d) begin
                         if (sof_due) begin
-                            tx_op_req      <= TX_OP_TOK;
-                            tx_pid4        <= PID_SOF;
-                            tx_tok_field11 <= uframe_cnt[13:3];
-                            tx_start       <= 1'b1;
-                            sof_sent_pulse <= 1'b1;
-                            state          <= ST_SEND_SOF;
+                            tx_op_req        <= TX_OP_TOK;
+                            tx_pid4          <= PID_SOF;
+                            tx_tok_field11   <= uframe_cnt[13:3];
+                            tx_start         <= 1'b1;
+                            sof_sent_pulse   <= 1'b1;
+                            sof_return_state <= ST_SCHED;
+                            state            <= ST_SEND_SOF;
                         end else if (agc_pend) begin
                             cmd_id <= CMD_LIVE_LNA;
                             state  <= ST_CTRL_LOAD;
@@ -1177,7 +1340,7 @@ module usb_ulpi_host_hackrf #(
 
                 ST_SEND_SOF: begin
                     if (tx_done) begin
-                        state          <= hackrf_ready ? ST_SCHED : ST_CTRL_LOAD;
+                        state <= sof_return_state;
                     end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
@@ -1196,8 +1359,9 @@ module usb_ulpi_host_hackrf #(
                 ST_BULK_IN_WAIT: begin
                     if (rx_pkt_done) begin
                         rx_iq_en <= 1'b0;
-                        if (rx_pid_valid && (rx_pid4 == PID_DATA0 || rx_pid4 == PID_DATA1)) begin
-                            // Valid bulk DATA packet -> ACK immediately
+                        if (!rx_err_seen && rx_pid_valid && rx_crc_ok &&
+                            (rx_pid4 == ep1_expected_pid)) begin
+                            // Valid fresh bulk DATA packet -> ACK & toggle DATA0/DATA1
                             tx_op_req        <= TX_OP_HSHK;
                             tx_pid4          <= PID_ACK;
                             tx_start         <= 1'b1;
@@ -1205,17 +1369,27 @@ module usb_ulpi_host_hackrf #(
                             ep1_toggle       <= ~ep1_toggle;
                             rx_pkt_count     <= rx_pkt_count + 16'd1;
                             state            <= ST_BULK_IN_ACK;
+                        end else if (!rx_err_seen && rx_pid_valid && rx_crc_ok &&
+                                     (rx_pid4 == PID_DATA0 || rx_pid4 == PID_DATA1)) begin
+                            // Valid duplicate-toggle bulk DATA (USB 2.0 §8.6.2):
+                            // ACK so device advances, but do NOT toggle or count (IQ was already gated off!)
+                            tx_op_req <= TX_OP_HSHK;
+                            tx_pid4   <= PID_ACK;
+                            tx_start  <= 1'b1;
+                            state     <= ST_BULK_IN_ACK;
                         end else begin
-                            // NAK / STALL -> brief backoff before re-scheduling
+                            // Bad CRC16, RxError, NAK, or STALL -> DO NOT ACK, backoff & retry!
                             timer <= 20'd0;
                             state <= ST_BULK_BACKOFF;
                         end
-                    end else if (timer >= 20'd1200) begin
-                        rx_iq_en <= 1'b0;
-                        timer    <= 20'd0;
-                        state    <= ST_BULK_BACKOFF;
-                    end else begin
-                        timer <= timer + 20'd1;
+                    end else if (!rx_active) begin
+                        if (timer >= 20'd1200) begin
+                            rx_iq_en <= 1'b0;
+                            timer    <= 20'd0;
+                            state    <= ST_BULK_BACKOFF;
+                        end else begin
+                            timer <= timer + 20'd1;
+                        end
                     end
                 end
 
@@ -1236,7 +1410,7 @@ module usb_ulpi_host_hackrf #(
                     end
                 end
 
-                default: state <= ST_PHY_RST;
+                default: state <= ST_WAIT_PHY_READY;
             endcase
         end
     end
