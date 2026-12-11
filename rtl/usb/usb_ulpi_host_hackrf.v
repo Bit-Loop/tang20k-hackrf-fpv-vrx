@@ -406,13 +406,60 @@ module usb_ulpi_host_hackrf #(
     reg [3:0]  tx_data_len;
     reg [7:0]  tx_buf [0:7];
 
+    // =========================================================================
+    // Main Host Controller FSM State Constants (declared before TX engine for disc_abort)
+    // =========================================================================
+    localparam [5:0] ST_WAIT_PHY_READY   = 6'd0;
+    localparam [5:0] ST_WR_OTG           = 6'd1;
+    localparam [5:0] ST_WR_FUNC_FS       = 6'd2;
+    localparam [5:0] ST_WAIT_ATTACH      = 6'd3;
+    localparam [5:0] ST_WR_FUNC_HS_RST   = 6'd4;
+    localparam [5:0] ST_WAIT_CHIRP_K     = 6'd5;
+    localparam [5:0] ST_WAIT_CHIRP_K_END = 6'd6;
+    localparam [5:0] ST_HOST_CHIRP       = 6'd7;
+    localparam [5:0] ST_POST_CHIRP_SE0   = 6'd8;
+    localparam [5:0] ST_WR_FUNC_HS_NORM  = 6'd9;
+
+    // Control transfer sub-states
+    localparam [5:0] ST_CTRL_LOAD        = 6'd10;
+    localparam [5:0] ST_CTRL_SETUP_TOK   = 6'd11;
+    localparam [5:0] ST_CTRL_SETUP_DATA  = 6'd12;
+    localparam [5:0] ST_CTRL_SETUP_ACK   = 6'd13;
+    localparam [5:0] ST_CTRL_DATA_TOK    = 6'd14;
+    localparam [5:0] ST_CTRL_DATA_OUT    = 6'd15;
+    localparam [5:0] ST_CTRL_DATA_WAIT   = 6'd16;
+    localparam [5:0] ST_CTRL_DATA_ACK    = 6'd17;
+    localparam [5:0] ST_CTRL_STAT_TOK    = 6'd18;
+    localparam [5:0] ST_CTRL_STAT_OUT    = 6'd19;
+    localparam [5:0] ST_CTRL_STAT_WAIT   = 6'd20;
+    localparam [5:0] ST_CTRL_STAT_ACK    = 6'd21;
+    localparam [5:0] ST_CTRL_RETRY_WAIT  = 6'd22;
+    localparam [5:0] ST_CTRL_DONE        = 6'd23;
+
+    // Live streaming & scheduler states
+    localparam [5:0] ST_SCHED            = 6'd24;
+    localparam [5:0] ST_SEND_SOF         = 6'd25;
+    localparam [5:0] ST_BULK_IN_TOK      = 6'd26;
+    localparam [5:0] ST_BULK_IN_WAIT     = 6'd27;
+    localparam [5:0] ST_BULK_IN_ACK      = 6'd28;
+    localparam [5:0] ST_BULK_BACKOFF     = 6'd29;
+    localparam [5:0] ST_DISC_RECOVER     = 6'd30;
+
+    reg [5:0]  state;
+
     reg [15:0] tx_idx;
     reg        chirp_is_j;
     reg [3:0]  chirp_sym_cnt;
     reg [15:0] tx_crc16;
-    wire [4:0]  tx_tok_crc5  = calc_crc5(tx_tok_field11);
-    wire [15:0] tx_crc16_fin = crc16_finish(tx_crc16);
-    wire        disc_abort   = hs_connected && host_disc_pulse;
+    wire [4:0]  tx_tok_crc5     = calc_crc5(tx_tok_field11);
+    wire [15:0] tx_crc16_fin    = crc16_finish(tx_crc16);
+    wire        in_hs_handshake = (state == ST_WR_FUNC_HS_RST)   ||
+                                  (state == ST_WAIT_CHIRP_K)     ||
+                                  (state == ST_WAIT_CHIRP_K_END) ||
+                                  (state == ST_HOST_CHIRP)       ||
+                                  (state == ST_POST_CHIRP_SE0)   ||
+                                  (state == ST_WR_FUNC_HS_NORM);
+    wire        disc_abort      = (hs_connected || in_hs_handshake) && host_disc_pulse;
 
     always @(posedge ulpi_clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -637,42 +684,6 @@ module usb_ulpi_host_hackrf #(
     // =========================================================================
     // Main Host Controller + HackRF Enumeration + Streaming FSM
     // =========================================================================
-    localparam [5:0] ST_WAIT_PHY_READY   = 6'd0;
-    localparam [5:0] ST_WR_OTG           = 6'd1;
-    localparam [5:0] ST_WR_FUNC_FS       = 6'd2;
-    localparam [5:0] ST_WAIT_ATTACH      = 6'd3;
-    localparam [5:0] ST_WR_FUNC_HS_RST   = 6'd4;
-    localparam [5:0] ST_WAIT_CHIRP_K     = 6'd5;
-    localparam [5:0] ST_WAIT_CHIRP_K_END = 6'd6;
-    localparam [5:0] ST_HOST_CHIRP       = 6'd7;
-    localparam [5:0] ST_POST_CHIRP_SE0   = 6'd8;
-    localparam [5:0] ST_WR_FUNC_HS_NORM  = 6'd9;
-
-    // Control transfer sub-states
-    localparam [5:0] ST_CTRL_LOAD        = 6'd10;
-    localparam [5:0] ST_CTRL_SETUP_TOK   = 6'd11;
-    localparam [5:0] ST_CTRL_SETUP_DATA  = 6'd12;
-    localparam [5:0] ST_CTRL_SETUP_ACK   = 6'd13;
-    localparam [5:0] ST_CTRL_DATA_TOK    = 6'd14;
-    localparam [5:0] ST_CTRL_DATA_OUT    = 6'd15;
-    localparam [5:0] ST_CTRL_DATA_WAIT   = 6'd16;
-    localparam [5:0] ST_CTRL_DATA_ACK    = 6'd17;
-    localparam [5:0] ST_CTRL_STAT_TOK    = 6'd18;
-    localparam [5:0] ST_CTRL_STAT_OUT    = 6'd19;
-    localparam [5:0] ST_CTRL_STAT_WAIT   = 6'd20;
-    localparam [5:0] ST_CTRL_STAT_ACK    = 6'd21;
-    localparam [5:0] ST_CTRL_RETRY_WAIT  = 6'd22;
-    localparam [5:0] ST_CTRL_DONE        = 6'd23;
-
-    // Live streaming & scheduler states
-    localparam [5:0] ST_SCHED            = 6'd24;
-    localparam [5:0] ST_SEND_SOF         = 6'd25;
-    localparam [5:0] ST_BULK_IN_TOK      = 6'd26;
-    localparam [5:0] ST_BULK_IN_WAIT     = 6'd27;
-    localparam [5:0] ST_BULK_IN_ACK      = 6'd28;
-    localparam [5:0] ST_BULK_BACKOFF     = 6'd29;
-    localparam [5:0] ST_DISC_RECOVER     = 6'd30;
-
     // Enumeration / Control Command IDs
     localparam [3:0] CMD_GET_DESC      = 4'd0;
     localparam [3:0] CMD_SET_ADDR      = 4'd1;
@@ -689,7 +700,6 @@ module usb_ulpi_host_hackrf #(
     localparam [3:0] CMD_LIVE_FREQ     = 4'd12;
     localparam [3:0] CMD_LIVE_AMP      = 4'd13;
 
-    reg [5:0]  state;
     reg [5:0]  retry_target_state;
     reg [5:0]  sof_return_state;
     reg [3:0]  cmd_id;
@@ -803,7 +813,7 @@ module usb_ulpi_host_hackrf #(
                         tx_reg_val  <= 8'h45;
                         tx_start    <= 1'b1;
                         state       <= ST_WR_FUNC_FS;
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
@@ -841,14 +851,18 @@ module usb_ulpi_host_hackrf #(
                         reset_timer_run <= 1'b1; // Start T_DRST >= RESET_HOLD_CYCLES timer
                         timer           <= 20'd0;
                         state           <= ST_WAIT_CHIRP_K;
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
 
                 ST_WAIT_CHIRP_K: begin
-                    // Qualify Device Chirp-K (LineState == 2'b10)
-                    if (linestate == 2'b10) begin
+                    // Qualify Device Chirp-K (LineState == 2'b10); recover to FS attach if T_DRST expires
+                    if (reset_hold_met) begin
+                        reset_timer_run <= 1'b0;
+                        timer           <= 20'd0;
+                        state           <= ST_DISC_RECOVER;
+                    end else if (linestate == 2'b10) begin
                         if (timer >= (CHIRP_K_MIN_CYCLES - 1)) begin
                             timer <= 20'd0;
                             state <= ST_WAIT_CHIRP_K_END;
@@ -861,7 +875,11 @@ module usb_ulpi_host_hackrf #(
                 end
 
                 ST_WAIT_CHIRP_K_END: begin
-                    if (linestate == 2'b00) begin
+                    if (reset_hold_met) begin
+                        reset_timer_run <= 1'b0;
+                        timer           <= 20'd0;
+                        state           <= ST_DISC_RECOVER;
+                    end else if (linestate == 2'b00) begin
                         // Launch SINGLE unbroken NOPID Host Chirp K-J-K-J-K-J stream!
                         tx_op_req <= TX_OP_CHIRP;
                         tx_start  <= 1'b1;
@@ -1034,7 +1052,7 @@ module usb_ulpi_host_hackrf #(
                         tx_buf[6] <= c_setup[6]; tx_buf[7] <= c_setup[7];
                         tx_start    <= 1'b1;
                         state       <= ST_CTRL_SETUP_DATA;
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
@@ -1043,7 +1061,7 @@ module usb_ulpi_host_hackrf #(
                     if (tx_done) begin
                         timer <= 20'd0;
                         state <= ST_CTRL_SETUP_ACK;
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
@@ -1096,7 +1114,7 @@ module usb_ulpi_host_hackrf #(
                             tx_start    <= 1'b1;
                             state       <= ST_CTRL_DATA_OUT;
                         end
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
@@ -1105,7 +1123,7 @@ module usb_ulpi_host_hackrf #(
                     if (tx_done) begin
                         timer <= 20'd0;
                         state <= ST_CTRL_DATA_WAIT;
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
@@ -1163,7 +1181,7 @@ module usb_ulpi_host_hackrf #(
                         tx_tok_field11 <= {4'd0, dev_addr};
                         tx_start       <= 1'b1;
                         state          <= ST_CTRL_STAT_TOK;
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
@@ -1180,7 +1198,7 @@ module usb_ulpi_host_hackrf #(
                             timer <= 20'd0;
                             state <= ST_CTRL_STAT_WAIT;
                         end
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
@@ -1189,7 +1207,7 @@ module usb_ulpi_host_hackrf #(
                     if (tx_done) begin
                         timer <= 20'd0;
                         state <= ST_CTRL_STAT_WAIT;
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
@@ -1232,7 +1250,7 @@ module usb_ulpi_host_hackrf #(
                 ST_CTRL_STAT_ACK: begin
                     if (tx_done) begin
                         state <= ST_CTRL_DONE;
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
@@ -1366,7 +1384,7 @@ module usb_ulpi_host_hackrf #(
                 ST_SEND_SOF: begin
                     if (tx_done) begin
                         state <= sof_return_state;
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
@@ -1376,7 +1394,7 @@ module usb_ulpi_host_hackrf #(
                         rx_iq_en <= 1'b1;
                         timer    <= 20'd0;
                         state    <= ST_BULK_IN_WAIT;
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
@@ -1421,7 +1439,7 @@ module usb_ulpi_host_hackrf #(
                 ST_BULK_IN_ACK: begin
                     if (tx_done) begin
                         state <= ST_SCHED;
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
