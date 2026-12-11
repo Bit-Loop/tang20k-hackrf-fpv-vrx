@@ -133,6 +133,7 @@ class BehavioralUSB3317HackRF:
         # ULPI RX queue (PHY -> Link): entries are ("RXCMD", byte) or ("DATA", byte) or ("END", byte)
         self.rx_queue: deque[tuple[str, int]] = deque()
         self.tx_active = False
+        self.tx_cmd_ack = False
         self.tx_is_regw = False
         self.tx_reg_addr = 0
         self.tx_pid4 = 0
@@ -331,6 +332,8 @@ class BehavioralUSB3317HackRF:
             self.cycle += 1
 
             # Check PHY active-low reset pin
+            if not self.dut.ulpi_rst.value.is_resolvable:
+                continue
             rst_pin = int(self.dut.ulpi_rst.value)
             if rst_pin == 0:
                 self.reset_seen = True
@@ -340,6 +343,7 @@ class BehavioralUSB3317HackRF:
                 self.dut.ulpi_data_i.value = 0
                 dir_cur = 1
                 self.tx_active = False
+                self.tx_cmd_ack = False
                 continue
 
             if self.phy_state == "IN_RESET":
@@ -387,6 +391,7 @@ class BehavioralUSB3317HackRF:
                         if cmd_code == 2:
                             # Register write: 10_xxxxxx
                             self.tx_active = True
+                            self.tx_cmd_ack = True
                             self.tx_is_regw = True
                             self.tx_reg_addr = txd & 0x3F
                             self.tx_bytes = bytearray()
@@ -394,6 +399,7 @@ class BehavioralUSB3317HackRF:
                         elif cmd_code == 1:
                             # Transmit USB packet: 01_00_pppp
                             self.tx_active = True
+                            self.tx_cmd_ack = True
                             self.tx_is_regw = False
                             self.tx_pid4 = txd & 0xF
                             self.tx_bytes = bytearray()
@@ -403,6 +409,10 @@ class BehavioralUSB3317HackRF:
                         next_dir = 1
                         next_nxt = 0
                         turnaround_in = True
+                elif self.tx_cmd_ack:
+                    # Cycle where Link samples nxt=1 acknowledging TXCMD and presents byte 0 next
+                    self.tx_cmd_ack = False
+                    next_nxt = 1
                 else:
                     if stp:
                         # End of TX transfer
@@ -490,10 +500,10 @@ async def test_ulpi_hackrf_bringup_enum_stream_and_agc(dut):
 
     cocotb.start_soon(iq_monitor())
 
-    # Wait until HackRF enumeration completes and >= 4 512-byte EP1 IN bulk packets arrive
+    # Wait until HackRF enumeration completes, >= 4 EP1 IN bulk packets, and >= 3 SOF microframes (~250 us)
     for _ in range(45_000):
         await RisingEdge(dut.ulpi_clk)
-        if int(dut.rx_pkt_count.value) >= 4:
+        if int(dut.rx_pkt_count.value) >= 4 and len(phy.sof_cycles) >= 3:
             break
     else:
         raise AssertionError(

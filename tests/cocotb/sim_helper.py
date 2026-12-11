@@ -59,6 +59,12 @@ def run_cocotb_test(
     )
     env = dict(extra_env or {})
     env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")
+    # Avoid oss-cad-suite bundled libexpat conflict with system libpython3.12 on Ubuntu 24.04
+    sys_expat = Path("/usr/lib/x86_64-linux-gnu/libexpat.so.1")
+    if sys_expat.exists():
+        cur_preload = os.environ.get("LD_PRELOAD", "")
+        if str(sys_expat) not in cur_preload:
+            env["LD_PRELOAD"] = f"{sys_expat}:{cur_preload}".rstrip(":")
     runner.test(
         hdl_toplevel=toplevel,
         test_module=test_module,
