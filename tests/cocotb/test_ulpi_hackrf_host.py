@@ -676,7 +676,7 @@ async def test_ulpi_hackrf_bringup_enum_stream_and_agc(dut):
         f"USB 2.0 HS Reset duration {reset_dur} cycles < RESET_HOLD_CYCLES (200)!"
     )
 
-    # Verify USB 2.0 §7.1.7.5 post-chirp SE0 idle period (T_DCHSE0: 100..500 us; sim >= 40 cycles)
+    # Verify USB 2.0 §7.1.7.5 post-chirp SE0 idle period (T_DCHSE0: 100..500 us; sim CHIRP_SE0_CYCLES=60)
     assert phy.host_chirp_end_cycle is not None, "Host Chirp completion cycle not recorded!"
     assert len(phy.post_chirp_tx_events) >= 1, "No FUNC_CTRL HS normal write observed after Host Chirp!"
     first_post_chirp_cycle, first_post_chirp_cmd = phy.post_chirp_tx_events[0]
@@ -684,11 +684,11 @@ async def test_ulpi_hackrf_bringup_enum_stream_and_agc(dut):
         f"First ULPI TX after Host Chirp must be FUNC_CTRL reg write (0x84), got {first_post_chirp_cmd:#04x}"
     )
     se0_idle_cycles = first_post_chirp_cycle - phy.host_chirp_end_cycle
-    assert se0_idle_cycles >= 40, (
-        f"USB 2.0 §7.1.7.5 violation: post-chirp SE0 idle gap was only {se0_idle_cycles} cycles "
-        f"(expected >= 40 cycles; hardware default T_DCHSE0 = 100..500 us)!"
+    assert 60 <= se0_idle_cycles <= 80, (
+        f"USB 2.0 §7.1.7.5 violation: post-chirp SE0 idle gap was {se0_idle_cycles} cycles "
+        f"(expected 60..80 cycles for CHIRP_SE0_CYCLES=60; hardware default 15,000 = 250 us in 100..500 us)!"
     )
-    assert phy.sof_cycles[0] > phy.hs_reset_end_cycle > phy.host_chirp_end_cycle + 40, (
+    assert phy.sof_cycles[0] > phy.hs_reset_end_cycle > phy.host_chirp_end_cycle + 60, (
         f"First SOF ({phy.sof_cycles[0]}) or HS normal write ({phy.hs_reset_end_cycle}) "
         f"violated post-chirp SE0 idle period after chirp end ({phy.host_chirp_end_cycle})!"
     )
@@ -802,7 +802,7 @@ async def test_ulpi_hackrf_bringup_enum_stream_and_agc(dut):
     assert any(c > disc_cycle for c in phy.func_fs_write_cycles), (
         "Host did not write FUNC_CTRL=0x45 (FS attach detect) after HostDisconnect!"
     )
-    assert len(phy.post_chirp_se0_gaps) >= 2 and phy.post_chirp_se0_gaps[-1] >= 40, (
+    assert len(phy.post_chirp_se0_gaps) >= 2 and 60 <= phy.post_chirp_se0_gaps[-1] <= 80, (
         f"Re-enumeration after HostDisconnect violated post-chirp SE0 idle gap: {phy.post_chirp_se0_gaps}"
     )
 
@@ -906,6 +906,7 @@ def test_ulpi_hackrf_host():
             "RESET_HOLD_CYCLES": 200,
             "CHIRP_K_MIN_CYCLES": 40,
             "CHIRP_SYM_CYCLES": 12,
+            "CHIRP_SE0_CYCLES": 60,
             "SOF_PERIOD_CYCLES": 7500,
         },
         sim="icarus",

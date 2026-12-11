@@ -8,8 +8,9 @@
 //     (avoids silicon deadlock since USB3317 stops ulpi_clk while RESETB=0).
 //   - OTG_CTRL DpPulldown/DmPulldown + VBUS enable, FS/HS attach detection,
 //     full USB 2.0 §7.1.7.5 HS Reset (>= RESET_HOLD_CYCLES) + Device Chirp-K +
-//     single unbroken NOPID Host Chirp K-J-K-J-K-J (zero STP/SE0 gaps), and
-//     FUNC_CTRL HS normal mode (Xcvr=00, Term=0, OpMode=00).
+//     single unbroken NOPID Host Chirp K-J-K-J-K-J (zero STP/SE0 gaps),
+//     post-chirp SE0 idle period (T_DCHSE0 = 250 us default, 100..500 us spec),
+//     and FUNC_CTRL HS normal mode (Xcvr=00, Term=0, OpMode=00).
 //   - Unbroken 125 us microframe SOF scheduler (7,500 cycles @ 60 MHz) serviced
 //     across enumeration, EP0 NAK retries, and live EP1 IN bulk streaming.
 //   - Deterministic HackRF EP0 enumeration & libhackrf vendor control transfers
@@ -34,6 +35,7 @@ module usb_ulpi_host_hackrf #(
     parameter integer RESET_HOLD_CYCLES   = 600_000, // 10 ms USB 2.0 T_DRST @ 60 MHz (overridden in sim)
     parameter integer CHIRP_K_MIN_CYCLES  = 60_000,  // 1 ms Device Chirp-K qualification @ 60 MHz
     parameter integer CHIRP_SYM_CYCLES    = 3_000,   // 50 us Host Chirp K/J symbol length @ 60 MHz
+    parameter integer CHIRP_SE0_CYCLES    = 15_000,  // 250 us post-chirp SE0 idle (USB 2.0 T_DCHSE0: 100..500 us)
     parameter integer SOF_PERIOD_CYCLES   = 7_500    // 125 us microframe SOF @ 60 MHz
 ) (
     input  wire        ref_clk,          // Always-on 27 MHz reference clock (drives ulpi_rst!)
@@ -254,6 +256,10 @@ module usb_ulpi_host_hackrf #(
                         end
                         2'b10: begin // HostDisconnect!
                             host_disc_pulse <= 1'b1;
+                            desc_b8         <= 8'd0;
+                            desc_b9         <= 8'd0;
+                            desc_b10        <= 8'd0;
+                            desc_b11        <= 8'd0;
                             if (rx_active) begin
                                 rx_active   <= 1'b0;
                                 rx_err_seen <= 1'b1;
@@ -406,6 +412,7 @@ module usb_ulpi_host_hackrf #(
     reg [15:0] tx_crc16;
     wire [4:0]  tx_tok_crc5  = calc_crc5(tx_tok_field11);
     wire [15:0] tx_crc16_fin = crc16_finish(tx_crc16);
+    wire        disc_abort   = hs_connected && host_disc_pulse;
 
     always @(posedge ulpi_clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -417,6 +424,12 @@ module usb_ulpi_host_hackrf #(
             chirp_is_j    <= 1'b0;
             chirp_sym_cnt <= 4'd0;
             tx_crc16      <= 16'hFFFF;
+        end else if (disc_abort) begin
+            // Abort any active TX (including TXS_STP) on HostDisconnect so no stale tx_done leaks
+            tx_state      <= TXS_IDLE;
+            tx_done       <= 1'b0;
+            ulpi_stp      <= 1'b0;
+            ulpi_data_o   <= 8'h00;
         end else begin
             tx_done  <= 1'b0;
             ulpi_stp <= 1'b0;
@@ -632,7 +645,8 @@ module usb_ulpi_host_hackrf #(
     localparam [5:0] ST_WAIT_CHIRP_K     = 6'd5;
     localparam [5:0] ST_WAIT_CHIRP_K_END = 6'd6;
     localparam [5:0] ST_HOST_CHIRP       = 6'd7;
-    localparam [5:0] ST_WR_FUNC_HS_NORM  = 6'd8;
+    localparam [5:0] ST_POST_CHIRP_SE0   = 6'd8;
+    localparam [5:0] ST_WR_FUNC_HS_NORM  = 6'd9;
 
     // Control transfer sub-states
     localparam [5:0] ST_CTRL_LOAD        = 6'd10;
@@ -657,6 +671,7 @@ module usb_ulpi_host_hackrf #(
     localparam [5:0] ST_BULK_IN_WAIT     = 6'd27;
     localparam [5:0] ST_BULK_IN_ACK      = 6'd28;
     localparam [5:0] ST_BULK_BACKOFF     = 6'd29;
+    localparam [5:0] ST_DISC_RECOVER     = 6'd30;
 
     // Enumeration / Control Command IDs
     localparam [3:0] CMD_GET_DESC      = 4'd0;
@@ -745,7 +760,9 @@ module usb_ulpi_host_hackrf #(
             clr_amp_pend   <= 1'b0;
 
             // Global USB HostDisconnect handler (RXCMD[5:4] == 2'b10) -> automatic re-enumeration!
-            if (hs_connected && host_disc_pulse) begin
+            // Route through ST_DISC_RECOVER so any aborted TX (including TXS_STP) clears cleanly
+            // before launching FUNC_CTRL = 0x45 in ST_WR_FUNC_FS.
+            if (disc_abort) begin
                 hs_connected     <= 1'b0;
                 hackrf_ready     <= 1'b0;
                 streaming_active <= 1'b0;
@@ -756,11 +773,7 @@ module usb_ulpi_host_hackrf #(
                 ep1_toggle       <= 1'b0;
                 cmd_id           <= CMD_GET_DESC;
                 timer            <= 20'd0;
-                tx_op_req        <= TX_OP_REGW;
-                tx_reg_addr      <= ULPI_REG_FUNC_CTRL;
-                tx_reg_val       <= 8'h45; // Return to FS attach detection
-                tx_start         <= 1'b1;
-                state            <= ST_WR_FUNC_FS;
+                state            <= ST_DISC_RECOVER;
             end else case (state)
                 // -------------------------------------------------------------
                 // ULPI PHY Bring-Up & USB 2.0 High-Speed Chirp Handshake
@@ -799,7 +812,7 @@ module usb_ulpi_host_hackrf #(
                     if (tx_done) begin
                         timer <= 20'd0;
                         state <= ST_WAIT_ATTACH;
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
@@ -858,16 +871,28 @@ module usb_ulpi_host_hackrf #(
 
                 ST_HOST_CHIRP: begin
                     if (tx_done) begin
-                        // Entire continuous K-J-K-J-K-J + T_DRST reset finished -> HS Normal Mode!
+                        // USB 2.0 §7.1.7.5: Hold SE0 idle for T_DCHSE0 (100..500 us) after
+                        // Host Chirp K-J ends before switching FUNC_CTRL to HS normal (0x40) / SOF.
+                        timer <= 20'd0;
+                        state <= ST_POST_CHIRP_SE0;
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
+                        tx_start <= 1'b1;
+                    end
+                end
+
+                ST_POST_CHIRP_SE0: begin
+                    if ((timer + 20'd1) >= CHIRP_SE0_CYCLES[19:0]) begin
+                        // Post-chirp SE0 idle complete -> switch FUNC_CTRL to HS Normal Mode (0x40)
                         // SuspendM=1, OpMode=00, TermSelect=0, XcvrSelect=00 -> 8'h40
                         reset_timer_run <= 1'b0;
+                        timer           <= 20'd0;
                         tx_op_req       <= TX_OP_REGW;
                         tx_reg_addr     <= ULPI_REG_FUNC_CTRL;
                         tx_reg_val      <= 8'h40;
                         tx_start        <= 1'b1;
                         state           <= ST_WR_FUNC_HS_NORM;
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
-                        tx_start <= 1'b1;
+                    end else begin
+                        timer <= timer + 20'd1;
                     end
                 end
 
@@ -884,7 +909,7 @@ module usb_ulpi_host_hackrf #(
                         sof_sent_pulse   <= 1'b1;
                         sof_return_state <= ST_CTRL_LOAD;
                         state            <= ST_SEND_SOF;
-                    end else if (tx_state == TXS_IDLE && !ulpi_dir && !dir_d) begin
+                    end else if (tx_state == TXS_IDLE && !tx_start && !ulpi_dir && !dir_d) begin
                         tx_start <= 1'b1;
                     end
                 end
@@ -1407,6 +1432,17 @@ module usb_ulpi_host_hackrf #(
                         state <= ST_SCHED;
                     end else begin
                         timer <= timer + 20'd1;
+                    end
+                end
+
+                ST_DISC_RECOVER: begin
+                    // Wait until TX engine is cleanly idle (no stale tx_done) and ULPI bus is free
+                    if (tx_state == TXS_IDLE && !tx_done && !ulpi_dir && !dir_d) begin
+                        tx_op_req   <= TX_OP_REGW;
+                        tx_reg_addr <= ULPI_REG_FUNC_CTRL;
+                        tx_reg_val  <= 8'h45; // Return to FS attach detection
+                        tx_start    <= 1'b1;
+                        state       <= ST_WR_FUNC_FS;
                     end
                 end
 

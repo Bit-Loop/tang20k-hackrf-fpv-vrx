@@ -220,6 +220,7 @@ def test_top_integration():
             "RESET_HOLD_CYCLES": 140,
             "CHIRP_K_MIN_CYCLES": 40,
             "CHIRP_SYM_CYCLES": 12,
+            "CHIRP_SE0_CYCLES": 40,
             "SOF_PERIOD_CYCLES": 7500,
             "BTN_DEBOUNCE_CYCLES": 16,
         },

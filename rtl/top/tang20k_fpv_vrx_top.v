@@ -27,6 +27,7 @@ module tang20k_fpv_vrx_top #(
     parameter integer RESET_HOLD_CYCLES   = 600_000, // 10 ms USB 2.0 T_DRST @ 60 MHz
     parameter integer CHIRP_K_MIN_CYCLES  = 60_000,
     parameter integer CHIRP_SYM_CYCLES    = 3_000,
+    parameter integer CHIRP_SE0_CYCLES    = 15_000,
     parameter integer SOF_PERIOD_CYCLES   = 7_500,
     parameter integer BTN_DEBOUNCE_CYCLES = 1_200_000 // 20 ms @ 60 MHz
 ) (
@@ -241,6 +242,7 @@ module tang20k_fpv_vrx_top #(
         .RESET_HOLD_CYCLES  (RESET_HOLD_CYCLES),
         .CHIRP_K_MIN_CYCLES (CHIRP_K_MIN_CYCLES),
         .CHIRP_SYM_CYCLES   (CHIRP_SYM_CYCLES),
+        .CHIRP_SE0_CYCLES   (CHIRP_SE0_CYCLES),
         .SOF_PERIOD_CYCLES  (SOF_PERIOD_CYCLES)
     ) u_usb_host (
         .ref_clk          (clk_27m),
