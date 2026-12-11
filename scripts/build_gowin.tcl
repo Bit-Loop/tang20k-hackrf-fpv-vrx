@@ -18,7 +18,7 @@ add_file -type verilog rtl/video/tmds_encoder.v
 add_file -type verilog rtl/video/hdmi_tx_top.v
 add_file -type verilog rtl/top/tang20k_fpv_vrx_top.v
 
-add_file -type cst constraints/tang_primer_20k_dock.cst
+add_file -type cst constraints/tang_primer_20k_dock_gowin.cst
 add_file -type sdc constraints/tang_primer_20k_dock.sdc
 
 set_option -top_module tang20k_fpv_vrx_top

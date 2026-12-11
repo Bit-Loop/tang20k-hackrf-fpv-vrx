@@ -8,6 +8,8 @@
 //     * Cam2HDMI/OV5640_HDMI720P_DDR3/src/OV5640_HDMI720P.cst
 // Note: T10 (SI/D2), A13 (READY), C13 (DONE) are dual-purpose configuration
 // pins; pack with --sspi_as_gpio --mspi_as_gpio --ready_as_gpio --done_as_gpio.
+// Uses separate _p / _n IO_LOC entries required by nextpnr-himbaechel.
+// For native Gowin EDA (paired G16,H15 syntax), see tang_primer_20k_dock_gowin.cst.
 // =============================================================================
 
 // --- 27 MHz Crystal Clock (Bank 0/1, IOT27A GCLKT_0) ---

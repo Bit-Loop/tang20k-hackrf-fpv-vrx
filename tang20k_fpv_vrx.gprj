@@ -18,7 +18,7 @@
         <File path="rtl/video/tmds_encoder.v" type="file.verilog" enable="1"/>
         <File path="rtl/video/hdmi_tx_top.v" type="file.verilog" enable="1"/>
         <File path="rtl/top/tang20k_fpv_vrx_top.v" type="file.verilog" enable="1"/>
-        <File path="constraints/tang_primer_20k_dock.cst" type="file.cst" enable="1"/>
+        <File path="constraints/tang_primer_20k_dock_gowin.cst" type="file.cst" enable="1"/>
         <File path="constraints/tang_primer_20k_dock.sdc" type="file.sdc" enable="1"/>
     </FileList>
 </Project>
