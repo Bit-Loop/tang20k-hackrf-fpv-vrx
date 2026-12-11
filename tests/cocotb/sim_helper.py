@@ -55,7 +55,7 @@ def run_cocotb_test(
         build_dir=str(build_dir),
         parameters=parameters or {},
         build_args=build_args,
-        always=True,
+        always=False,
     )
     env = dict(extra_env or {})
     env["PYTHONPATH"] = str(REPO_ROOT) + os.pathsep + os.environ.get("PYTHONPATH", "")

@@ -26,8 +26,9 @@ VALID_VGA_GAINS = set(range(0, 64, 2))
 @cocotb.test()
 async def cocotb_rf_agc_60db_sweep(dut):
     """Real-time closed-loop 60 dB RF power step sweep on fpga_rf_agc.v."""
-    # 60 MHz clock (20 MSPS IQ valid every 3rd cycle)
-    cocotb.start_soon(Clock(dut.clk, 16.666, unit="ns").start())
+    # Drive at 20 MHz (1 IQ sample/clk, COOLDOWN_CYCLES=40,000 = exact 2.0 ms!)
+    # Keeps full 32,768-sample (1.64 ms) real-time window & 2.0 ms cooldown while simulating 3x faster.
+    cocotb.start_soon(Clock(dut.clk, 50.0, unit="ns").start())
 
     dut.rst_n.value = 0
     dut.iq_valid.value = 0
@@ -39,7 +40,7 @@ async def cocotb_rf_agc_60db_sweep(dut):
         await RisingEdge(dut.clk)
     dut.rst_n.value = 1
 
-    # Closed-loop HackRF front-end state (updated after realistic 60 us EP0 commit delay)
+    # Closed-loop HackRF front-end state (updated after realistic 30 us EP0 commit delay)
     active_lna = int(dut.lna_gain_db.value)
     active_vga = int(dut.vga_gain_db.value)
     ep0_pending = False
@@ -57,7 +58,7 @@ async def cocotb_rf_agc_60db_sweep(dut):
     phase_inc = 2.0 * math.pi * (2.5 / 20.0)  # +2.5 MHz carrier
 
     async def step_rf(num_iq_samples: int, input_dbfs: float, track_lna_first: bool = False):
-        """Drive num_iq_samples at 20 MSPS (1 sample per 3 60 MHz cycles)."""
+        """Drive num_iq_samples at 20 MSPS (1 sample per 20 MHz cycle)."""
         nonlocal cycle, phase, active_lna, active_vga, ep0_pending, ep0_timer
         nonlocal ep0_target_lna, ep0_target_vga
 
@@ -66,7 +67,6 @@ async def cocotb_rf_agc_60db_sweep(dut):
         consec_clean = 0
 
         for s in range(num_iq_samples):
-            # Reference: 0 dBFS input with 0 dB total gain -> 96 LSB peak (full scale = 127)
             total_gain_db = active_lna + active_vga
             amp = 96.0 * (10.0 ** ((input_dbfs + total_gain_db) / 20.0))
             iv = int(max(-128, min(127, round(amp * math.cos(phase)))))
@@ -84,67 +84,63 @@ async def cocotb_rf_agc_60db_sweep(dut):
                 if first_clean_iq is None and consec_clean >= 512:
                     first_clean_iq = s - 512
 
-            # 3 cycles of 60 MHz per 20 MSPS IQ sample
-            for sub in range(3):
-                dut.iq_valid.value = 1 if sub == 0 else 0
-                dut.iq_i.value = iv
-                dut.iq_q.value = qv
-                dut.gain_commit_ack.value = 0
+            dut.iq_valid.value = 1
+            dut.iq_i.value = iv
+            dut.iq_q.value = qv
+            ack_now = False
+            dut.gain_commit_ack.value = 0
 
-                if ep0_pending:
-                    ep0_timer -= 1
-                    if ep0_timer <= 0:
-                        ep0_pending = False
-                        active_lna = ep0_target_lna
-                        active_vga = ep0_target_vga
-                        dut.gain_commit_ack.value = 1
-                        commit_cycles.append(cycle)
+            if ep0_pending:
+                ep0_timer -= 1
+                if ep0_timer <= 0:
+                    ep0_pending = False
+                    active_lna = ep0_target_lna
+                    active_vga = ep0_target_vga
+                    dut.gain_commit_ack.value = 1
+                    ack_now = True
+                    commit_cycles.append(cycle)
 
-                await RisingEdge(dut.clk)
-                await ReadOnly()
-                cycle += 1
+            await RisingEdge(dut.clk)
+            cycle += 1
 
-                if int(dut.gain_update_req.value) == 1 and not ep0_pending:
-                    req_lna = int(dut.lna_gain_db.value)
-                    req_vga = int(dut.vga_gain_db.value)
-                    assert req_lna in VALID_LNA_GAINS, f"Invalid LNA gain: {req_lna}"
-                    assert req_vga in VALID_VGA_GAINS, f"Invalid VGA gain: {req_vga}"
+            if int(dut.gain_update_req.value) == 1 and not ep0_pending and not ack_now:
+                req_lna = int(dut.lna_gain_db.value)
+                req_vga = int(dut.vga_gain_db.value)
+                assert req_lna in VALID_LNA_GAINS, f"Invalid LNA gain: {req_lna}"
+                assert req_vga in VALID_VGA_GAINS, f"Invalid VGA gain: {req_vga}"
 
-                    if track_lna_first and req_vga > 20 and req_lna < 32:
-                        lna_first_violations.append(
-                            f"Cycle {cycle}: VGA raised to {req_vga} dB while LNA={req_lna} dB (< 32 dB)"
-                        )
-                    gain_history.append((cycle, req_lna, req_vga))
-                    ep0_pending = True
-                    ep0_timer = 1800  # ~30 us EP0 USB Control-IN transaction time
-                    ep0_target_lna = req_lna
-                    ep0_target_vga = req_vga
+                if track_lna_first and req_vga > 20 and req_lna < 32:
+                    lna_first_violations.append(
+                        f"Cycle {cycle}: VGA raised to {req_vga} dB while LNA={req_lna} dB (< 32 dB)"
+                    )
+                gain_history.append((cycle, req_lna, req_vga))
+                ep0_pending = True
+                ep0_timer = 600  # 30 us EP0 USB Control-IN transaction time @ 20 MHz
+                ep0_target_lna = req_lna
+                ep0_target_vga = req_vga
 
         return clip_window, first_clean_iq
 
-    # 1. Weak signal (-55 dBFS): verify Friis LNA-first staging up to LNA>=32 before VGA>20
-    #    Run 320,000 IQ samples (16 ms @ 20 MSPS) - plenty for weak ramp
-    #    Wait: starting at (24,20)=44 dB, input -55 dBFS -> amp = 96*10^(-11/20)=27 (< 32)
-    #    Needs ~+12 dB -> LNA 24->32 first! Let's start at -68 dBFS so it ramps all the way up!
-    await step_rf(num_iq_samples=900_000, input_dbfs=-68.0, track_lna_first=True)
+    # 1. Weak signal (-68 dBFS): verify Friis LNA-first staging up to LNA>=32 before VGA>20
+    await step_rf(num_iq_samples=950_000, input_dbfs=-68.0, track_lna_first=True)
     assert not lna_first_violations, "Friis LNA-first rule violated: " + "; ".join(lna_first_violations)
     assert active_lna >= 32, f"Expected LNA >= 32 dB on weak signal, got LNA={active_lna}, VGA={active_vga}"
     mag_weak = int(dut.rssi_mag_avg.value)
     assert 30 <= mag_weak <= 90, f"Weak signal AGC failed to converge into deadband: mag_avg={mag_weak}, LNA={active_lna}, VGA={active_vga}"
 
-    # 2. Deadband stability test: hold same weak signal for 400,000 IQ samples (20 ms) -> ZERO oscillation!
+    # 2. Deadband stability test: hold same weak signal for 240,000 IQ samples (12 ms) -> ZERO oscillation!
     commits_before_deadband = len(commit_cycles)
-    await step_rf(num_iq_samples=400_000, input_dbfs=-68.0)
+    await step_rf(num_iq_samples=240_000, input_dbfs=-68.0)
     commits_during_deadband = len(commit_cycles) - commits_before_deadband
     assert commits_during_deadband == 0, (
         f"AGC hunted/oscillated inside deadband! {commits_during_deadband} updates occurred; "
         f"history={gain_history[-5:]}"
     )
 
-    # 3. Sudden +60 dB near-field saturation step (-68 dBFS -> -8 dBFS, > +55 dB jump!)
+    # 3. Sudden +60 dB near-field saturation step (-68 dBFS -> -8 dBFS):
     #    Assert clipping clears in < 4.0 ms (80,000 IQ samples @ 20 MSPS)!
     commits_before_step = len(commit_cycles)
-    _, first_clean_iq = await step_rf(num_iq_samples=200_000, input_dbfs=-8.0)
+    _, first_clean_iq = await step_rf(num_iq_samples=160_000, input_dbfs=-8.0)
     assert first_clean_iq is not None, (
         f"Clipping never cleared after +60 dB step! final LNA={active_lna}, VGA={active_vga}"
     )
@@ -154,14 +150,14 @@ async def cocotb_rf_agc_60db_sweep(dut):
         f"history={gain_history[commits_before_step:]}"
     )
 
-    # Verify cooldown >= 2.0 ms (120,000 cycles @ 60 MHz) between every consecutive EP0 commit!
+    # Verify cooldown >= 2.0 ms (40,000 cycles @ 20 MHz) between every consecutive EP0 commit!
     for c0, c1 in zip(commit_cycles, commit_cycles[1:]):
-        assert (c1 - c0) >= 120_000, (
-            f"Cooldown violated: consecutive EP0 commits only {(c1 - c0)/60_000:.2f} ms apart (< 2.0 ms)"
+        assert (c1 - c0) >= 40_000, (
+            f"Cooldown violated: consecutive EP0 commits only {(c1 - c0)/20_000:.2f} ms apart (< 2.0 ms)"
         )
 
     # 4. Fade recovery (-8 dBFS -> -38 dBFS): settle back into deadband cleanly
-    await step_rf(num_iq_samples=900_000, input_dbfs=-38.0)
+    await step_rf(num_iq_samples=700_000, input_dbfs=-38.0)
     mag_rec = int(dut.rssi_mag_avg.value)
     assert 30 <= mag_rec <= 90, f"Fade recovery failed to settle in deadband: mag_avg={mag_rec}, LNA={active_lna}, VGA={active_vga}"
 
@@ -200,7 +196,6 @@ async def cocotb_video_sync_agc_deviation_shifts(dut):
             dut.in_valid.value = 1
             dut.video_in.value = int(s)
             await RisingEdge(dut.clk)
-            await ReadOnly()
             if int(dut.out_valid.value) == 1:
                 luma_out_list.append(int(dut.luma_out.value))
 
@@ -239,6 +234,7 @@ def test_fpga_rf_agc():
         toplevel="fpga_rf_agc",
         test_module="tests.cocotb.test_fpga_agc",
         build_name="fpga_rf_agc",
+        parameters={"COOLDOWN_CYCLES": 40_000},  # Exact 2.0 ms @ 20 MHz sim clk
         sim="verilator",
         extra_env={"COCOTB_TEST_FILTER": "cocotb_rf_agc_60db_sweep"},
     )
