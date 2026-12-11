@@ -80,16 +80,17 @@ module osd_overlay (
     // 2-digit BCD for LNA (0..40) and VGA (0..62)
     function [7:0] bin6_to_bcd;
         input [5:0] v;
-        reg [3:0] t, o;
+        reg [3:0] t;
+        reg [5:0] rem;
         begin
-            if (v >= 6'd60)      begin t = 4'd6; o = v - 6'd60; end
-            else if (v >= 6'd50) begin t = 4'd5; o = v - 6'd50; end
-            else if (v >= 6'd40) begin t = 4'd4; o = v - 6'd40; end
-            else if (v >= 6'd30) begin t = 4'd3; o = v - 6'd30; end
-            else if (v >= 6'd20) begin t = 4'd2; o = v - 6'd20; end
-            else if (v >= 6'd10) begin t = 4'd1; o = v - 6'd10; end
-            else                 begin t = 4'd0; o = v[3:0];    end
-            bin6_to_bcd = {t, o};
+            if (v >= 6'd60)      begin t = 4'd6; rem = v - 6'd60; end
+            else if (v >= 6'd50) begin t = 4'd5; rem = v - 6'd50; end
+            else if (v >= 6'd40) begin t = 4'd4; rem = v - 6'd40; end
+            else if (v >= 6'd30) begin t = 4'd3; rem = v - 6'd30; end
+            else if (v >= 6'd20) begin t = 4'd2; rem = v - 6'd20; end
+            else if (v >= 6'd10) begin t = 4'd1; rem = v - 6'd10; end
+            else                 begin t = 4'd0; rem = v;         end
+            bin6_to_bcd = {t, rem[3:0]};
         end
     endfunction
 

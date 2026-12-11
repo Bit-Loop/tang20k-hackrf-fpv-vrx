@@ -119,6 +119,8 @@ module sync_separator (
     // Line-end IIR tracker updates
     wire signed [16:0] lmin_s17     = line_min_lpf;
     wire signed [16:0] bp_avg_s17   = $signed(bp_sum_lpf[19:4]);
+    wire signed [16:0] tip_next_s17 = tip_s17 + ((lmin_s17 - tip_s17) >>> 3);
+    wire signed [16:0] blk_next_s17 = blk_s17 + ((bp_avg_s17 - blk_s17) >>> 3);
     wire               levels_sane  = (bp_cnt_lpf == 6'd16) && ((bp_avg_s17 - lmin_s17) >= 17'sd36) &&
                                       (lmin_s17 > -17'sd500) && (bp_avg_s17 < 17'sd500);
 
@@ -204,8 +206,8 @@ module sync_separator (
 
                     // Update slow adaptive slicer levels ONLY on clean lines (immune to static bursts)
                     if (levels_sane && (got_sync_line || !sync_locked)) begin
-                        sync_tip_lvl <= $signed(tip_s17 + ((lmin_s17 - tip_s17) >>> 3));
-                        blank_lvl    <= $signed(blk_s17 + ((bp_avg_s17 - blk_s17) >>> 3));
+                        sync_tip_lvl <= $signed(tip_next_s17[15:0]);
+                        blank_lvl    <= $signed(blk_next_s17[15:0]);
                     end
                     line_min_lpf <= 16'sd32767;
                     bp_sum_lpf   <= 21'sd0;

@@ -110,22 +110,30 @@ module tang20k_fpv_vrx_top #(
     );
 
     // Synchronized domain resets (active-high internal sync FFs drive Gowin DFFCE.CLEAR directly without LUT1 invert)
-    reg [1:0] hdmi_rst_sync_p;
-    wire      hdmi_rst_n = ~hdmi_rst_sync_p[1];
+    reg  hdmi_rst_meta_p;
+    reg  hdmi_rst_sync_p;
+    wire hdmi_rst_n = ~hdmi_rst_sync_p;
     always @(posedge pix_clk or negedge rst_n) begin
-        if (!rst_n)
-            hdmi_rst_sync_p <= 2'b11;
-        else
-            hdmi_rst_sync_p <= {hdmi_rst_sync_p[0], ~pll_lock};
+        if (!rst_n) begin
+            hdmi_rst_meta_p <= 1'b1;
+            hdmi_rst_sync_p <= 1'b1;
+        end else begin
+            hdmi_rst_meta_p <= ~pll_lock;
+            hdmi_rst_sync_p <= hdmi_rst_meta_p;
+        end
     end
 
-    reg [1:0] ulpi_rst_sync_p;
-    wire      ulpi_rst_n = ~ulpi_rst_sync_p[1];
+    reg  ulpi_rst_meta_p;
+    reg  ulpi_rst_sync_p;
+    wire ulpi_rst_n = ~ulpi_rst_sync_p;
     always @(posedge ulpi_clk or negedge rst_n) begin
-        if (!rst_n)
-            ulpi_rst_sync_p <= 2'b11;
-        else
-            ulpi_rst_sync_p <= {ulpi_rst_sync_p[0], ~ulpi_rst};
+        if (!rst_n) begin
+            ulpi_rst_meta_p <= 1'b1;
+            ulpi_rst_sync_p <= 1'b1;
+        end else begin
+            ulpi_rst_meta_p <= ~ulpi_rst;
+            ulpi_rst_sync_p <= ulpi_rst_meta_p;
+        end
     end
 
     // =========================================================================
@@ -342,7 +350,6 @@ module tang20k_fpv_vrx_top #(
     // 5. Stage A Coarse RF/IF Hardware AGC (60 MHz / 20 MSPS)
     // =========================================================================
     wire [7:0] rssi_mag_avg;
-    wire       rf_overload;
 
     fpga_rf_agc u_rf_agc (
         .clk             (ulpi_clk),
@@ -356,7 +363,7 @@ module tang20k_fpv_vrx_top #(
         .vga_gain_db     (agc_vga_db),
         .rssi_mag_avg    (rssi_mag_avg),
         .last_clip_count (),
-        .overload_flag   (rf_overload)
+        .overload_flag   ()
     );
 
     // =========================================================================

@@ -8,7 +8,7 @@
 //     guarantees 0 pixel clocks of HSYNC/VSYNC/DE jitter under total RF blackout,
 //     preventing monitor/goggles HDMI drop or blue-screen blanking.
 //   - Integrates hardware 8x8 bitmap OSD overlay, 3x 8b/10b TMDS encoders,
-//     4x Gowin OSER10 10:1 DDR serializers, and 4x Gowin ELVDS_OBUF buffers.
+//     4x Gowin OSER10 10:1 DDR serializers, and 4x Gowin TLVDS_OBUF buffers.
 // =============================================================================
 `timescale 1ns / 1ps
 
@@ -165,7 +165,7 @@ module hdmi_tx_top (
         .tmds_out (tmds_ch2)
     );
 
-    // 4x Gowin OSER10 (10:1 DDR @ 135 MHz -> 270 Mbps/lane) + ELVDS_OBUF
+    // 4x Gowin OSER10 (10:1 DDR @ 135 MHz -> 270 Mbps/lane) + TLVDS_OBUF
     wire tmds_ser_clk_o;
     wire [2:0] tmds_ser_d_o;
     wire ser_rst = ~rst_n;
