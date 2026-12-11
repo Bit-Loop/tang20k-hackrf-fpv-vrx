@@ -59,11 +59,12 @@ HackRF's 8-bit `MAX5864` ADC provides ~48 dB dynamic range with no onboard hardw
 
 ### Stage A — Coarse RF/IF Hardware AGC (`rtl/agc/fpga_rf_agc.v`)
 
-Operates over `32,768`-sample windows (`1.64 ms` @ 20 MSPS), plus a `2,048`-sample (`102 us`) fast rail-to-rail saturation detector. Computes `clip_count` (`|I| >= 116 || |Q| >= 116`) and L1 envelope RSSI `mag_avg = mean(max(|I|,|Q|) + 0.5 * min(|I|,|Q|))`.
+Operates over `32,768`-sample windows (`1.64 ms` @ 20 MSPS), paired with a **rolling `2,048`-sample (`102 us`) dual-axis ADC rail occupancy detector** (`|I| >= 126 && |Q| >= 126`) running continuously across every sub-window (zero phase blindspot). Computes `clip_count` (`|I| >= 116 || |Q| >= 116`) and L1 envelope RSSI `mag_avg = mean(max(|I|,|Q|) + 0.5 * min(|I|,|Q|))`.
 
 | FSM State | Trigger Condition | Gain Action | Staging Priority & Rationale |
 | :--- | :--- | :--- | :--- |
-| `ST_MEASURE` | `sample_cnt == 2047` & `clip >= 1280` (`>62.5%`) | **Fast Rail-to-Rail Attack (`-48 dB`)** -> `ST_EVAL` | Cuts `VGA` down to `16 dB` first, then steps `LNA` down by `8 dB`, then cuts remaining `VGA`. Clears a `+60 dB` near-field saturation step in `<= 2` commits (`< 2.5 ms`). |
+| `ST_MEASURE` | Every `2,048` samples: `both_rail >= 1640` (`>=80%`, `>= +18 dB` FM overload) | **Extreme Rail Attack (`-48 dB`)** -> `ST_EVAL` | Cuts `VGA` down to `16 dB` first, then steps `LNA` down in `8 dB` increments, then remaining `VGA` only when `LNA == 0`. Clears `+60 dB` near-field overload in `< 2.5 ms`. |
+| `ST_MEASURE` | Every `2,048` samples: `both_rail >= 960` (`>=47%`, `+8..+18 dB` FM overload) | **Heavy Rail Attack (`-32 dB`)** -> `ST_EVAL` | Same strict VGA-down-to-16-dB-first -> LNA-8-dB priority; avoids over-slamming mild `+1..+7 dB` FM peaks (`both_rail < 47%`) into noise blackout. |
 | `ST_MEASURE` | `sample_cnt == 32767` (`1.64 ms`) | Snapshot `(mag_avg, clip_count)` -> `ST_EVAL` | Completes full measurement window with zero pipelined timing bottleneck. |
 | `ST_EVAL` | `clip_count > 256` (`>0.78%`) or `mag_avg > 88` | **Moderate Attack (`-6 dB` / `-8 dB`)** -> `ST_WAIT_ACK` | Steps `VGA` down `-6 dB` to `16 dB` first, then `LNA` `-8 dB`, preventing MAX2837 mixer/baseband compression. |
 | `ST_EVAL` | `clip_count == 0` & `mag_avg < 32` for `3` consecutive windows (`~5 ms`) | **Slow Decay (`+2..+8 dB`)** -> `ST_WAIT_ACK` | **Friis Noise-Figure Priority**: ramps `LNA` up to `32 dB` *before* raising `VGA` above `20 dB`; reserves `LNA = 40 dB` + high `VGA` for deep fade. |
@@ -101,16 +102,17 @@ Decoded bit-for-bit directly from physical `135 MHz` DDR serialized `tmds_d_p/n[
 
 ![Decoded 720x480p60 TMDS Simulation Frame](artifacts/decoded_frame.png)
 
-### Automated Test Suite Summary (`make test` — 10/10 Passed)
+### Automated Test Suite Summary (`make test` — 11/11 Passed)
 
 | Testbench | Verified Behavior & Measured Metrics | Result |
 | :--- | :--- | :--- |
-| `test_ulpi_hackrf_host` | Behavioral `USB3317` + Mock HackRF: HS K/J chirp, `125 us` (`7500 ± 4` cyc) `SOF` period, `SET_ADDRESS(1)`, `SET_CONFIGURATION(1)`, all `libhackrf` EP0 requests (`0xC0` Control-IN on `19`/`20`, `-2.5 MHz` LO offset on `16`, `AMP=0`), `NAK`/`NYET` retries, continuous `EP1 IN` 512B streaming, glitch-free mid-stream AGC & channel/amp updates | **PASS** |
-| `test_fpga_agc` (`fpga_rf_agc` + `video_sync_agc`) | 60 dB step power sweep: `+60 dB` near-field overload clears clipping in `< 4 ms` (`VGA` reduced before `LNA`), Friis LNA-first weak ramp (`LNA -> 32 dB` before `VGA > 20 dB`), zero oscillation in `[32..88]` deadband, `>= 2 ms` cooldown; baseband `video_sync_agc` normalizes active luma within `±3%` across `±30%` FM deviation shifts | **PASS** |
+| `test_ulpi_hackrf_host` | Real `USB3317` `RESETB`/`CLKOUT` gating (`ulpi_clk` stopped when `ulpi_rst=0`, released by `27 MHz` `ref_clk`), single unbroken `NOPID` HS K-J-K-J-K-J chirp (`>= T_DRST`), unbroken `125 us` `SOF` across `>125 us` `SET_FREQ` NAK storms, `VID=0x1d50/PID=0x6089` check, spec-compliant `NYET`/`NAK` Control-OUT, `0xC0` Control-IN on `19`/`20`, `-2.5 MHz` LO offset on `16`, RX CRC16 + duplicate-toggle `EP1 IN` filtering, simultaneous `SOF+AGC+Tune+Amp` race, and `HostDisconnect` re-enumeration | **PASS** |
+| `test_fpga_agc` (`fpga_rf_agc` + `video_sync_agc`) | 60 dB step power sweep: mild `+1.5 dB` FM overload steps gently (no false `-48 dB` slam), mid-window `+60 dB` near-field overload clears clipping in `< 4 ms` (strict `VGA -> 16 dB` before `LNA` invariant), Friis LNA-first weak ramp (`LNA -> 32 dB` before `VGA > 20 dB`), zero oscillation in `[32..88]` deadband, `>= 2 ms` cooldown; baseband `video_sync_agc` normalizes active luma within `±3%` across `±30%` FM deviation shifts | **PASS** |
 | `test_fm_demod` | Zero-IF DC spike rejection **`> 150 dB`** (gate `> 35 dB`), CORDIC FM demod correlation **`0.999+`** vs Python golden reference (gate `> 0.96`), AM multipath dip immunity, zero overflow across full-scale `[-128, 127]` IQ | **PASS** |
 | `test_sync_separator` | NTSC (525i/240p) flywheel lock held continuously through `-3 dB SNR` heavy static burst (zero spurious HSYNC period glitches) + automatic switchover to PAL (625i/288p) detection | **PASS** |
-| `test_sync_and_hdmi` | Physical DDR TMDS decode into `artifacts/decoded_frame.png`: active SMPTE bars **PSNR `> 34 dB`** (gate `> 28 dB`), glass-to-glass latency **`~105 us`** (gate `< 250 us`), **0 pixel-clock jitter** on HDMI `HSYNC`/`VSYNC`/`DE` across clean video, `-3 dB` bursts, and total RF snow blackout | **PASS** |
-| `test_top_integration` | Full `tang20k_fpv_vrx_top` integration with `rPLL`, `CLKDIV`, `OSER10`, `TLVDS_OBUF`, USB3317 PHY, button debouncers (`S1..S4`), channel LUT, and status LEDs (`led_n[5:0]`) | **PASS** |
+| `test_sync_and_hdmi` | NTSC `720x480p60` physical DDR TMDS decode into `artifacts/decoded_frame.png`: active SMPTE bars **PSNR `> 34 dB`** (gate `> 28 dB`), glass-to-glass latency **`~105 us`** (gate `< 250 us`), **0 pixel-clock jitter** on HDMI `HSYNC`/`VSYNC`/`DE` across clean video, `-3 dB` bursts, and total RF snow blackout | **PASS** |
+| `test_pal_720x576p50_hdmi` | End-to-end PAL (625i/288p) wideband FM IQ -> dynamic NTSC->PAL switchover -> `720x576p50` (`864x625`) physical DDR TMDS decode with **0 pixel-clock HSYNC/DE jitter** across all 576 active lines and **PSNR `> 28 dB`** | **PASS** |
+| `test_top_integration` | Full `tang20k_fpv_vrx_top` integration with real `USB3317` `RESETB`/`CLKOUT` gating, `rPLL`, `CLKDIV`, `OSER10`, `TLVDS_OBUF`, glitch-free atomic telemetry CDC, button debouncers (`S1..S4`), channel LUT, and status LEDs (`led_n[5:0]`) | **PASS** |
 | `test_golden_model` (3 tests) | Pre-emphasis/de-emphasis identity, NTSC/PAL composite + wideband FM loopback, 60 dB RF profile & TMDS control token round-trip | **PASS** |
 
 ---
@@ -121,13 +123,14 @@ Synthesized, placed, routed, and packed with the open-source flow (`yosys` + `ne
 
 | Resource / Clock | Used / Achieved | Available / Required | Utilization / Margin | Gate |
 | :--- | :---: | :---: | :---: | :---: |
-| **LUT4** | `6,761` (`+ 5,046 ALU`) | `20,736` | `32.61%` (`56.94%` combined) | `< 80%` **PASS** |
-| **DFF (Registers)** | `3,860` | `15,552` | `24.82%` | **PASS** |
+| **LUT4** | `7,228` (`+ 5,228 ALU`) | `20,736` | `34.86%` (`60.07%` combined) | `< 80%` **PASS** |
+| **DFF (Registers)** | `4,049` | `15,552` | `26.04%` | **PASS** |
 | **BSRAM (18 Kb)** | `3` (`2 DPB + 1 DPX9B`) | `46` | `6.52%` | `<= 46` **PASS** |
 | **MULT18X18 (DSP)** | `5` (`4 FM + 1 Video AGC`) | `48` | `10.42%` | `<= 48` **PASS** |
 | **rPLL / CLKDIV / OSER10** | `1 / 1 / 4` | `2 / 8 / 384` | — | **PASS** |
-| **`ulpi_clk` (USB + DSP + AGC)** | **`63.97 MHz`** | `60.00 MHz` | `+6.6%` (`+1.03 ns` slack) | **PASS** |
-| **`pix_clk` (HDMI + OSD)** | **`49.49 MHz`** | `27.00 MHz` | `+83.3%` | **PASS** |
+| **`ulpi_clk` (USB + DSP + AGC)** | **`65.52 MHz`** | `60.00 MHz` | `+9.2%` (`+1.40 ns` slack) | **PASS** |
+| **`pix_clk` (HDMI + OSD)** | **`49.15 MHz`** | `27.00 MHz` | `+82.0%` | **PASS** |
+| **`clk_27m` (`ref_clk` -> `ulpi_rst`)** | **`269.91 MHz`** | `27.00 MHz` | `+899.7%` | **PASS** |
 | **Bitstream (`build/tang20k_fpv_vrx.fs`)** | `7,261,512 bytes` | `GW2A-18C` | Packed & verified | **PASS** |
 
 ---

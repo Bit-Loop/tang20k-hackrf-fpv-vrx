@@ -347,6 +347,147 @@ async def cocotb_full_iq_to_hdmi_tmds_frame_and_jitter(dut):
     assert best_psnr > 28.0, f"Decoded TMDS active bars PSNR {best_psnr:.2f} dB <= 28.0 dB!"
 
 
+@cocotb.test()
+async def cocotb_pal_720x576p50_switchover_and_tmds(dut):
+    """
+    End-to-end PAL (625i/288p) wideband FM IQ -> auto-detect NTSC->PAL switchover ->
+    720x576p50 (864x625) zero-jitter physical DDR TMDS decode & PSNR > 28 dB verification.
+    """
+    cocotb.start_soon(Clock(dut.dsp_clk, 50.0, unit="ns").start())
+    cocotb.start_soon(Clock(dut.ser_clk, 7.408, unit="ns").start())
+
+    dut.rst_n.value = 0
+    dut.iq_valid.value = 0
+    dut.iq_i.value = 0
+    dut.iq_q.value = 0
+    dut.osd_en.value = 1
+    dut.band_ascii.value = ord("F")
+    dut.ch_sel.value = 3          # F4 = 5800 MHz
+    dut.ch_freq_mhz.value = 5800
+    dut.rssi_mag.value = 84
+    dut.lna_db.value = 24
+    dut.vga_db.value = 18
+
+    for _ in range(25):
+        await RisingEdge(dut.ser_clk)
+    dut.rst_n.value = 1
+
+    # Generate 3.65 standard PAL fields (1,140 lines @ 64.0 us = 72.96 ms):
+    #   Lines 0..624  : Locks sync_separator & votes PAL (is_pal 0 -> 1 around line 624 = 39.9 ms)
+    #   HDMI Frame 0..2: Free-running NTSC (720x480p60, ends cleanly at 50.05 ms = PAL line 782)
+    #   HDMI Frame 3  : Switches atomically at frame boundary to PAL (720x576p50, 864x625 = 20.0 ms, lines 782..1094)
+    ref_pal_field = render_smpte_osd_image(720, 288, add_osd=False)
+    comp_pal, _, _ = generate_composite_video("PAL", num_lines=1140, add_osd=False, luma_image=ref_pal_field)
+    i8_pal, q8_pal = modulate_wideband_fm_iq(
+        comp_pal,
+        dc_spike=12.0 - 9.0j,
+        snr_db=28.0,
+        multipath_delay_samples=2,
+        multipath_gain=0.08 * np.exp(1j * 0.6),
+        seed=2027,
+    )
+
+    iq_done = False
+
+    async def drive_iq():
+        nonlocal iq_done
+        for idx in range(len(i8_pal)):
+            dut.iq_valid.value = 1
+            dut.iq_i.value = int(i8_pal[idx])
+            dut.iq_q.value = int(q8_pal[idx])
+            await RisingEdge(dut.dsp_clk)
+        iq_done = True
+
+    cocotb.start_soon(drive_iq())
+
+    pal_frame_rgb = np.zeros((576, 720, 3), dtype=np.uint8)
+    pal_hs_fall: list[int] = []
+    pal_de_widths: list[int] = []
+    pal_active_lines = 0
+    vsync_fall_pix: list[int] = []
+
+    pix_cnt = 0
+    prev_hs = 1
+    prev_vs = 1
+    prev_de = 0
+    cur_de_w = 0
+    vsync_count = 0
+    frame_active_y = -1
+    frame_active_x = 0
+
+    while pix_cnt < 1_960_000 and not iq_done:
+        await RisingEdge(dut.pix_clk)
+        pix_cnt += 1
+
+        if int(dut.rx_tmds_valid.value) == 0 or pix_cnt < 12:
+            continue
+
+        s0 = int(dut.rx_tmds_ch0_sym.value)
+        s1 = int(dut.rx_tmds_ch1_sym.value)
+        s2 = int(dut.rx_tmds_ch2_sym.value)
+        is_ctrl0, val0 = decode_tmds_10b(s0)
+        _, val1 = decode_tmds_10b(s1)
+        _, val2 = decode_tmds_10b(s2)
+
+        de = 0 if is_ctrl0 else 1
+        hs = (val0 & 1) if is_ctrl0 else 1
+        vs = ((val0 >> 1) & 1) if is_ctrl0 else 1
+
+        if prev_hs == 1 and hs == 0:
+            # Record HSYNC during active PAL Frame 3 (frame_active_y >= 0, after NTSC Frame 2 back porch ends!)
+            if vsync_count == 3 and frame_active_y >= 0:
+                pal_hs_fall.append(pix_cnt)
+        if prev_vs == 1 and vs == 0:
+            vsync_fall_pix.append(pix_cnt)
+            vsync_count += 1
+            frame_active_y = -1
+        if prev_de == 0 and de == 1:
+            cur_de_w = 1
+            frame_active_y += 1
+            frame_active_x = 0
+            if vsync_count == 3:
+                pal_active_lines += 1
+        elif prev_de == 1 and de == 1:
+            cur_de_w += 1
+            frame_active_x += 1
+        elif prev_de == 1 and de == 0:
+            if vsync_count == 3:
+                pal_de_widths.append(cur_de_w)
+
+        if de == 1 and vsync_count == 3 and 0 <= frame_active_y < 576 and 0 <= frame_active_x < 720:
+            pal_frame_rgb[frame_active_y, frame_active_x, 0] = val2
+            pal_frame_rgb[frame_active_y, frame_active_x, 1] = val1
+            pal_frame_rgb[frame_active_y, frame_active_x, 2] = val0
+
+        prev_hs = hs
+        prev_vs = vs
+        prev_de = de
+
+    assert int(dut.diff_pair_err.value) == 0, "Differential TMDS error in PAL mode!"
+    assert int(dut.is_pal.value) == 1, "Pipeline failed to auto-detect PAL from wideband FM IQ!"
+    assert pal_active_lines == 576, f"Expected 576 active lines in 720x576p50 PAL frame, got {pal_active_lines}"
+    assert all(w == 720 for w in pal_de_widths), f"PAL DE width jitter: {set(pal_de_widths)}"
+
+    # Verify PAL 864-pixel horizontal timing across ALL 576 active PAL lines (ZERO jitter!)
+    pal_hs_periods = [b - a for a, b in zip(pal_hs_fall, pal_hs_fall[1:])]
+    assert len(pal_hs_periods) >= 575, f"Too few PAL HSYNC periods captured: {len(pal_hs_periods)}"
+    assert all(p == 864 for p in pal_hs_periods), (
+        f"PAL 720x576p50 HSYNC jitter detected! Unique periods: {set(pal_hs_periods)} (expected strictly 864!)"
+    )
+
+    # Verify PAL active SMPTE bars (rows 40..240 are pure active PAL video, clear of top OSD & mid-frame VBI)
+    ref_row = ref_pal_field[0, 16:704]
+    ref_band = np.tile(ref_row, (200, 1))
+    best_psnr = -1.0
+    for dx in range(-12, 13):
+        dec_band = pal_frame_rgb[40:240, 16 + dx : 704 + dx, 1]
+        p = compute_psnr(ref_band, dec_band)
+        if p > best_psnr:
+            best_psnr = p
+    dut._log.info(f"Decoded PAL 720x576p50 TMDS Active SMPTE Bars PSNR: {best_psnr:.2f} dB")
+    assert best_psnr > 28.0, f"PAL 720x576p50 TMDS active bars PSNR {best_psnr:.2f} dB <= 28.0 dB!"
+
+
 def test_sync_separator():
     run_cocotb_test(
         sources=[RTL_DIR / "video" / "sync_separator.v"],
@@ -377,4 +518,26 @@ def test_sync_and_hdmi():
         build_name="sync_and_hdmi",
         sim="verilator",
         extra_env={"COCOTB_TEST_FILTER": "cocotb_full_iq_to_hdmi_tmds_frame_and_jitter"},
+    )
+
+
+def test_pal_720x576p50_hdmi():
+    run_cocotb_test(
+        sources=[
+            SIM_MODELS_DIR / "gowin_sim_prims.v",
+            RTL_DIR / "dsp" / "cordic_atan2.v",
+            RTL_DIR / "dsp" / "fm_video_demod.v",
+            RTL_DIR / "agc" / "video_sync_agc.v",
+            RTL_DIR / "video" / "sync_separator.v",
+            RTL_DIR / "video" / "bsram_linedoubler.v",
+            RTL_DIR / "video" / "osd_overlay.v",
+            RTL_DIR / "video" / "tmds_encoder.v",
+            RTL_DIR / "video" / "hdmi_tx_top.v",
+            SIM_MODELS_DIR / "tb_video_pipeline_harness.v",
+        ],
+        toplevel="tb_video_pipeline_harness",
+        test_module="tests.cocotb.test_sync_and_hdmi",
+        build_name="sync_and_hdmi",
+        sim="verilator",
+        extra_env={"COCOTB_TEST_FILTER": "cocotb_pal_720x576p50_switchover_and_tmds"},
     )

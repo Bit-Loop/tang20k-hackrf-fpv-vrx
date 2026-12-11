@@ -4,7 +4,7 @@
 #   - HDMI 5x DDR TMDS clock  : 135.0 MHz
 for net_name, net in ctx.nets:
     n = str(net_name)
-    if n in ("pix_clk", "clk_27m", "clk_27m_IBUF_I_O"):
+    if n in ("pix_clk", "clk_27m", "clk_27m_IBUF_I_O") or "ref_clk" in n:
         ctx.addClock(n, 27.0)
     elif n in ("tmds_ser_clk",):
         ctx.addClock(n, 135.0)

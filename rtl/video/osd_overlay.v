@@ -106,28 +106,37 @@ module osd_overlay (
                            (rssi_mag >= 8'd18)  ? 4'd2 :
                            (rssi_mag >= 8'd8)   ? 4'd1 : 4'd0;
 
-    // Registered telemetry BCD digits (breaks slow-changing BCD chain off pix_clk critical path)
+    // Registered telemetry BCD digits & status (cycle-aligned & off pix_clk critical path)
     reg [3:0] f_thou_r, f_hund_r, f_tens_r, f_ones_r;
     reg [7:0] lna_bcd_r, vga_bcd_r;
     reg [3:0] rssi_bars_r;
+    reg [7:0] band_ascii_r;
+    reg [2:0] ch_sel_r;
+    reg       sync_locked_r;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            f_thou_r    <= 4'd5;
-            f_hund_r    <= 4'd6;
-            f_tens_r    <= 4'd5;
-            f_ones_r    <= 4'd8;
-            lna_bcd_r   <= 8'h24;
-            vga_bcd_r   <= 8'h20;
-            rssi_bars_r <= 4'd0;
+            f_thou_r      <= 4'd5;
+            f_hund_r      <= 4'd6;
+            f_tens_r      <= 4'd5;
+            f_ones_r      <= 4'd8;
+            lna_bcd_r     <= 8'h24;
+            vga_bcd_r     <= 8'h20;
+            rssi_bars_r   <= 4'd0;
+            band_ascii_r  <= "R";
+            ch_sel_r      <= 3'd0;
+            sync_locked_r <= 1'b0;
         end else begin
-            f_thou_r    <= f_thou;
-            f_hund_r    <= f_hund;
-            f_tens_r    <= f_tens;
-            f_ones_r    <= f_ones;
-            lna_bcd_r   <= lna_bcd;
-            vga_bcd_r   <= vga_bcd;
-            rssi_bars_r <= rssi_bars;
+            f_thou_r      <= f_thou;
+            f_hund_r      <= f_hund;
+            f_tens_r      <= f_tens;
+            f_ones_r      <= f_ones;
+            lna_bcd_r     <= lna_bcd;
+            vga_bcd_r     <= vga_bcd;
+            rssi_bars_r   <= rssi_bars;
+            band_ascii_r  <= band_ascii;
+            ch_sel_r      <= ch_sel;
+            sync_locked_r <= sync_locked;
         end
     end
 
@@ -145,8 +154,8 @@ module osd_overlay (
     always @(*) begin
         case (char_idx)
             6'd0:  ch_ascii = "[";
-            6'd1:  ch_ascii = band_ascii;
-            6'd2:  ch_ascii = 8'h31 + {5'd0, ch_sel}; // '1'..'8'
+            6'd1:  ch_ascii = band_ascii_r;
+            6'd2:  ch_ascii = 8'h31 + {5'd0, ch_sel_r}; // '1'..'8'
             6'd3:  ch_ascii = " ";
             6'd4:  ch_ascii = 8'h30 + {4'd0, f_thou_r};
             6'd5:  ch_ascii = 8'h30 + {4'd0, f_hund_r};
@@ -189,10 +198,10 @@ module osd_overlay (
             6'd42: ch_ascii = "]";
             6'd43: ch_ascii = " ";
             6'd44: ch_ascii = "[";
-            6'd45: ch_ascii = sync_locked ? "L" : "S";
-            6'd46: ch_ascii = sync_locked ? "O" : "N";
-            6'd47: ch_ascii = sync_locked ? "C" : "O";
-            6'd48: ch_ascii = sync_locked ? "K" : "W";
+            6'd45: ch_ascii = sync_locked_r ? "L" : "S";
+            6'd46: ch_ascii = sync_locked_r ? "O" : "N";
+            6'd47: ch_ascii = sync_locked_r ? "C" : "O";
+            6'd48: ch_ascii = sync_locked_r ? "K" : "W";
             6'd49: ch_ascii = "]";
             default: ch_ascii = " ";
         endcase
@@ -258,13 +267,13 @@ module osd_overlay (
             if (px_on) begin
                 if (in_status) begin
                     // Bright green [LOCK], vivid orange-red [SNOW]
-                    r_out <= sync_locked ? 8'd48  : 8'd255;
-                    g_out <= sync_locked ? 8'd255 : 8'd80;
-                    b_out <= sync_locked ? 8'd64  : 8'd48;
+                    r_out <= sync_locked_r ? 8'd48  : 8'd255;
+                    g_out <= sync_locked_r ? 8'd255 : 8'd80;
+                    b_out <= sync_locked_r ? 8'd64  : 8'd48;
                 end else if (in_rssi && ch_ascii == "#") begin
                     // Signal bar color: green (>=4), yellow (2-3), red (1)
-                    r_out <= (rssi_bars >= 4'd4) ? 8'd64  : 8'd255;
-                    g_out <= (rssi_bars >= 4'd2) ? 8'd240 : 8'd64;
+                    r_out <= (rssi_bars_r >= 4'd4) ? 8'd64  : 8'd255;
+                    g_out <= (rssi_bars_r >= 4'd2) ? 8'd240 : 8'd64;
                     b_out <= 8'd48;
                 end else begin
                     // Crisp white text

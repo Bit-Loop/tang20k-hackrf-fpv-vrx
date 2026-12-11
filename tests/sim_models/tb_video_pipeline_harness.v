@@ -127,6 +127,7 @@ module tb_video_pipeline_harness (
         .wr_valid       (agc_valid),
         .wr_hsync       (sync_hsync_pulse),
         .wr_vsync       (sync_vsync_pulse),
+        .is_pal         (is_pal),
         .wr_luma        (agc_luma),
         .rd_clk         (pix_clk),
         .rd_rst_n       (rst_n),

@@ -99,20 +99,28 @@ class _DataProxy:
 
 @cocotb.test()
 async def cocotb_top_boot_buttons_and_tmds(dut):
-    """Full top-level Tang Primer 20K Dock bring-up, button channel/band/amp control, LEDs & TMDS."""
+    """Full top-level Tang Primer 20K Dock bring-up (real USB3317 CLKOUT gating), buttons, LEDs & TMDS."""
     cocotb.start_soon(Clock(dut.clk_27m, 37.038, unit="ns").start())
-    cocotb.start_soon(Clock(dut.ulpi_clk, 16.666, unit="ns").start())
 
     adapter = BidirectionalULPIAdapter(dut)
-    phy = BehavioralUSB3317HackRF(adapter)
+    # BehavioralUSB3317HackRF gates ulpi_clk OFF whenever ulpi_rst==0 (real USB3317 silicon behavior!)
+    phy = BehavioralUSB3317HackRF(adapter, inject_stress=False)
     cocotb.start_soon(phy.run())
 
     # Active-low reset & buttons (all released = 1)
     dut.rst_n.value = 0
     dut.btn_n.value = 0xF
-    for _ in range(15):
-        await RisingEdge(dut.ulpi_clk)
+    for _ in range(10):
+        await RisingEdge(dut.clk_27m)
     dut.rst_n.value = 1
+
+    # Wait for clk_27m-timed ulpi_rst to release and USB3317 CLKOUT to start!
+    for _ in range(200):
+        await RisingEdge(dut.clk_27m)
+        if dut.ulpi_rst.value.is_resolvable and int(dut.ulpi_rst.value) == 1:
+            break
+    else:
+        raise AssertionError("SILICON DEADLOCK: top-level ulpi_rst never released while ulpi_clk was stopped!")
 
     # Wait for USB HS connect, HackRF enumeration, and streaming active (led_n[0..3] active-low -> 0)
     for _ in range(30_000):

@@ -23,8 +23,8 @@
 `timescale 1ns / 1ps
 
 module tang20k_fpv_vrx_top #(
-    parameter integer PHY_RST_CYCLES      = 120,
-    parameter integer RESET_HOLD_CYCLES   = 600_000,
+    parameter integer PHY_RST_CYCLES      = 2_700,   // 100 us RESETB @ 27 MHz clk_27m
+    parameter integer RESET_HOLD_CYCLES   = 600_000, // 10 ms USB 2.0 T_DRST @ 60 MHz
     parameter integer CHIRP_K_MIN_CYCLES  = 60_000,
     parameter integer CHIRP_SYM_CYCLES    = 3_000,
     parameter integer SOF_PERIOD_CYCLES   = 7_500,
@@ -124,7 +124,7 @@ module tang20k_fpv_vrx_top #(
         if (!rst_n)
             ulpi_rst_sync_p <= 2'b11;
         else
-            ulpi_rst_sync_p <= {ulpi_rst_sync_p[0], 1'b0};
+            ulpi_rst_sync_p <= {ulpi_rst_sync_p[0], ~ulpi_rst};
     end
 
     // =========================================================================
@@ -170,6 +170,9 @@ module tang20k_fpv_vrx_top #(
     reg       amp_req_r;
     wire      tune_ack;
     wire      amp_ack;
+    wire      hs_connected;
+    wire      hackrf_ready;
+    wire      streaming_active;
 
     always @(posedge ulpi_clk or negedge ulpi_rst_n) begin
         if (!ulpi_rst_n) begin
@@ -179,27 +182,27 @@ module tang20k_fpv_vrx_top #(
             tune_req_r <= 1'b0;
             amp_req_r  <= 1'b0;
         end else begin
-            if (tune_ack) tune_req_r <= 1'b0;
-            if (amp_ack)  amp_req_r  <= 1'b0;
+            if (tune_ack || !hackrf_ready) tune_req_r <= 1'b0;
+            if (amp_ack  || !hackrf_ready) amp_req_r  <= 1'b0;
 
             if (btn_press[0]) begin
                 // S1: Channel Up
                 ch_sel     <= ch_sel + 3'd1;
-                tune_req_r <= 1'b1;
+                if (hackrf_ready) tune_req_r <= 1'b1;
             end else if (btn_press[1]) begin
                 // S2: Channel Down
                 ch_sel     <= ch_sel - 3'd1;
-                tune_req_r <= 1'b1;
+                if (hackrf_ready) tune_req_r <= 1'b1;
             end else if (btn_press[2]) begin
                 // S3: Band Step (0..5: R, F, A, B, E, L)
                 band_sel   <= (band_sel >= 3'd5) ? 3'd0 : (band_sel + 3'd1);
-                tune_req_r <= 1'b1;
+                if (hackrf_ready) tune_req_r <= 1'b1;
             end
 
             if (btn_press[3]) begin
                 // S4: RF 14 dB Amp Toggle
                 amp_enable <= ~amp_enable;
-                amp_req_r  <= 1'b1;
+                if (hackrf_ready) amp_req_r <= 1'b1;
             end
         end
     end
@@ -233,10 +236,6 @@ module tang20k_fpv_vrx_top #(
     wire       agc_req;
     wire       agc_ack;
 
-    wire       hs_connected;
-    wire       hackrf_ready;
-    wire       streaming_active;
-
     usb_ulpi_host_hackrf #(
         .PHY_RST_CYCLES     (PHY_RST_CYCLES),
         .RESET_HOLD_CYCLES  (RESET_HOLD_CYCLES),
@@ -244,8 +243,9 @@ module tang20k_fpv_vrx_top #(
         .CHIRP_SYM_CYCLES   (CHIRP_SYM_CYCLES),
         .SOF_PERIOD_CYCLES  (SOF_PERIOD_CYCLES)
     ) u_usb_host (
+        .ref_clk          (clk_27m),
         .ulpi_clk         (ulpi_clk),
-        .rst_n            (ulpi_rst_n),
+        .rst_n            (rst_n),
         .ulpi_rst         (ulpi_rst),
         .ulpi_dir         (ulpi_dir),
         .ulpi_nxt         (ulpi_nxt),
@@ -280,17 +280,22 @@ module tang20k_fpv_vrx_top #(
     wire        fifo_rd_valid;
     wire        fifo_rd_empty;
     wire [10:0] fifo_rd_level;
+    reg         fifo_high_water;
     reg  [1:0]  pace_cnt;
     wire        pace_rd_en = !fifo_rd_empty &&
-                             ((fifo_rd_level > 11'd640) ? (pace_cnt >= 2'd1) : (pace_cnt >= 2'd2));
+                             (fifo_high_water ? (pace_cnt >= 2'd1) : (pace_cnt >= 2'd2));
 
     always @(posedge ulpi_clk or negedge ulpi_rst_n) begin
         if (!ulpi_rst_n) begin
-            pace_cnt <= 2'd0;
-        end else if (pace_rd_en) begin
-            pace_cnt <= 2'd0;
-        end else if (pace_cnt < 2'd2) begin
-            pace_cnt <= pace_cnt + 2'd1;
+            pace_cnt        <= 2'd0;
+            fifo_high_water <= 1'b0;
+        end else begin
+            fifo_high_water <= (fifo_rd_level > 11'd640);
+            if (pace_rd_en) begin
+                pace_cnt <= 2'd0;
+            end else if (pace_cnt < 2'd2) begin
+                pace_cnt <= pace_cnt + 2'd1;
+            end
         end
     end
 
@@ -424,6 +429,7 @@ module tang20k_fpv_vrx_top #(
         .wr_valid       (v_agc_valid),
         .wr_hsync       (sync_hsync_pulse),
         .wr_vsync       (sync_vsync_pulse),
+        .is_pal         (is_pal),
         .wr_luma        (v_agc_luma),
         .rd_clk         (pix_clk),
         .rd_rst_n       (hdmi_rst_n),
@@ -435,43 +441,59 @@ module tang20k_fpv_vrx_top #(
     );
 
     // =========================================================================
-    // 9. Telemetry CDC (ulpi_clk -> pix_clk) & Zero-Blue-Screen HDMI TX + OSD
+    // 9. Glitch-Free Atomic Telemetry CDC (ulpi_clk -> pix_clk) & HDMI TX + OSD
+    //    Toggle-handshake snapshots the full 46-bit telemetry bundle every ~34 us
+    //    so multi-bit buses (freq, RSSI, LNA, VGA) never skew across clock edges.
     // =========================================================================
-    reg [7:0]  osd_band_s1, osd_band_s2;
-    reg [2:0]  osd_ch_s1,   osd_ch_s2;
-    reg [12:0] osd_freq_s1, osd_freq_s2;
-    reg [7:0]  osd_rssi_s1, osd_rssi_s2;
-    reg [5:0]  osd_lna_s1,  osd_lna_s2;
-    reg [5:0]  osd_vga_s1,  osd_vga_s2;
-    reg [1:0]  osd_lock_s,  osd_pal_s;
+    reg [10:0] telem_div;
+    reg        telem_tog_u;
+    reg [45:0] telem_snap_u;
+
+    always @(posedge ulpi_clk or negedge ulpi_rst_n) begin
+        if (!ulpi_rst_n) begin
+            telem_div    <= 11'd0;
+            telem_tog_u  <= 1'b0;
+            telem_snap_u <= {8'h52, 3'd0, 13'd5658, 8'd0, 6'd24, 6'd20, 1'b0, 1'b0};
+        end else begin
+            telem_div <= telem_div + 11'd1;
+            if (telem_div == 11'd0) begin
+                telem_snap_u <= {band_ascii, ch_sel, ch_freq_mhz, rssi_mag_avg,
+                                 agc_lna_db, agc_vga_db, sync_locked, is_pal};
+            end else if (telem_div == 11'd16) begin
+                telem_tog_u <= ~telem_tog_u;
+            end
+        end
+    end
+
+    reg [2:0]  telem_tog_p;
+    reg [45:0] telem_snap_p;
 
     always @(posedge pix_clk or negedge hdmi_rst_n) begin
         if (!hdmi_rst_n) begin
-            osd_band_s1 <= "R";       osd_band_s2 <= "R";
-            osd_ch_s1   <= 3'd0;      osd_ch_s2   <= 3'd0;
-            osd_freq_s1 <= 13'd5658;  osd_freq_s2 <= 13'd5658;
-            osd_rssi_s1 <= 8'd0;      osd_rssi_s2 <= 8'd0;
-            osd_lna_s1  <= 6'd24;     osd_lna_s2  <= 6'd24;
-            osd_vga_s1  <= 6'd20;     osd_vga_s2  <= 6'd20;
-            osd_lock_s  <= 2'b00;
-            osd_pal_s   <= 2'b00;
+            telem_tog_p  <= 3'b000;
+            telem_snap_p <= {8'h52, 3'd0, 13'd5658, 8'd0, 6'd24, 6'd20, 1'b0, 1'b0};
         end else begin
-            osd_band_s1 <= band_ascii;   osd_band_s2 <= osd_band_s1;
-            osd_ch_s1   <= ch_sel;       osd_ch_s2   <= osd_ch_s1;
-            osd_freq_s1 <= ch_freq_mhz;  osd_freq_s2 <= osd_freq_s1;
-            osd_rssi_s1 <= rssi_mag_avg; osd_rssi_s2 <= osd_rssi_s1;
-            osd_lna_s1  <= agc_lna_db;   osd_lna_s2  <= osd_lna_s1;
-            osd_vga_s1  <= agc_vga_db;   osd_vga_s2  <= osd_vga_s1;
-            osd_lock_s  <= {osd_lock_s[0], sync_locked};
-            osd_pal_s   <= {osd_pal_s[0],  is_pal};
+            telem_tog_p <= {telem_tog_p[1:0], telem_tog_u};
+            if (telem_tog_p[2] ^ telem_tog_p[1]) begin
+                telem_snap_p <= telem_snap_u;
+            end
         end
     end
+
+    wire [7:0]  osd_band_p = telem_snap_p[45:38];
+    wire [2:0]  osd_ch_p   = telem_snap_p[37:35];
+    wire [12:0] osd_freq_p = telem_snap_p[34:22];
+    wire [7:0]  osd_rssi_p = telem_snap_p[21:14];
+    wire [5:0]  osd_lna_p  = telem_snap_p[13:8];
+    wire [5:0]  osd_vga_p  = telem_snap_p[7:2];
+    wire        osd_lock_p = telem_snap_p[1];
+    wire        osd_pal_p  = telem_snap_p[0];
 
     hdmi_tx_top u_hdmi_tx (
         .pix_clk        (pix_clk),
         .ser_clk        (tmds_ser_clk),
         .rst_n          (hdmi_rst_n),
-        .is_pal         (osd_pal_s[1]),
+        .is_pal         (osd_pal_p),
         .osd_en         (1'b1),
         .rd_hsync_start (ld_hsync_start),
         .rd_x           (ld_rd_x),
@@ -480,13 +502,13 @@ module tang20k_fpv_vrx_top #(
         .video_hsync    (),
         .video_vsync    (),
         .video_luma     (ld_rd_luma),
-        .band_ascii     (osd_band_s2),
-        .ch_sel         (osd_ch_s2),
-        .ch_freq_mhz    (osd_freq_s2),
-        .rssi_mag       (osd_rssi_s2),
-        .lna_db         (osd_lna_s2),
-        .vga_db         (osd_vga_s2),
-        .sync_locked    (osd_lock_s[1]),
+        .band_ascii     (osd_band_p),
+        .ch_sel         (osd_ch_p),
+        .ch_freq_mhz    (osd_freq_p),
+        .rssi_mag       (osd_rssi_p),
+        .lna_db         (osd_lna_p),
+        .vga_db         (osd_vga_p),
+        .sync_locked    (osd_lock_p),
         .tmds_clk_p     (tmds_clk_p),
         .tmds_clk_n     (tmds_clk_n),
         .tmds_d_p       (tmds_d_p),

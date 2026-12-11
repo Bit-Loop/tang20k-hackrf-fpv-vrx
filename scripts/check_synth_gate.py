@@ -50,7 +50,7 @@ def main() -> int:
     for clk_name, info in fmax.items():
         achieved = info.get("achieved", 0.0)
         lname = clk_name.lower()
-        if "pix" in lname or "27" in lname or "clkdiv" in lname:
+        if "pix" in lname or "27" in lname or "clkdiv" in lname or "ref_clk" in lname:
             req = 27.0
         elif "ser" in lname or "135" in lname or "clkout" in lname:
             req = 135.0

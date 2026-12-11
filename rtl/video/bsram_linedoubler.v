@@ -14,8 +14,9 @@
 `timescale 1ns / 1ps
 
 module bsram_linedoubler #(
-    parameter integer ACTIVE_START_SAMPLES = 94,     // 4.7us HSYNC + 4.7us back porch @ 10 MSPS
-    parameter integer STEP_Q16             = 88474   // 13.5 MHz / 10.0 MSPS * 65536
+    parameter integer ACTIVE_START_NTSC = 94,     // 4.7us HSYNC + 4.7us back porch @ 10 MSPS
+    parameter integer ACTIVE_START_PAL  = 104,    // 4.7us HSYNC + 5.7us back porch @ 10 MSPS
+    parameter integer STEP_Q16          = 88474   // 13.5 MHz / 10.0 MSPS * 65536
 ) (
     // Write domain (10 MSPS luma strobe in wr_clk domain)
     input  wire       wr_clk,
@@ -23,6 +24,7 @@ module bsram_linedoubler #(
     input  wire       wr_valid,
     input  wire       wr_hsync,
     input  wire       wr_vsync,
+    input  wire       is_pal,
     input  wire [7:0] wr_luma,
 
     // Read domain (27.0 MHz free-running HDMI pixel clock)
@@ -76,9 +78,10 @@ module bsram_linedoubler #(
     wire       do_mem_wr;
     wire [11:0] mem_wr_addr;
     wire [7:0]  mem_wr_data;
+    wire [9:0]  active_start_s = is_pal ? ACTIVE_START_PAL[9:0] : ACTIVE_START_NTSC[9:0];
 
     wire active_wr_now = wr_valid && !wr_hsync &&
-                         (wr_sample_cnt >= ACTIVE_START_SAMPLES[9:0]) &&
+                         (wr_sample_cnt >= active_start_s) &&
                          (wr_x < 10'd720);
 
     assign do_mem_wr   = active_wr_now || pend_wr2;
@@ -117,7 +120,7 @@ module bsram_linedoubler #(
                 if (wr_sample_cnt < 10'd1023)
                     wr_sample_cnt <= wr_sample_cnt + 10'd1;
 
-                if ((wr_sample_cnt >= ACTIVE_START_SAMPLES[9:0]) && (wr_x < 10'd720)) begin
+                if ((wr_sample_cnt >= active_start_s) && (wr_x < 10'd720)) begin
                     px_frac <= next_acc[15:0];
                     if (px_step >= 2'd2) begin
                         if ((wr_x + 10'd1) < 10'd720) begin
