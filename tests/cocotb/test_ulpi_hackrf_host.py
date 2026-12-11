@@ -110,8 +110,12 @@ class BehavioralUSB3317HackRF:
         self.linestate = 0  # 0=SE0, 1=J, 2=K
         self.hs_reset_start_cycle: int | None = None
         self.hs_reset_end_cycle: int | None = None
+        self.host_chirp_end_cycle: int | None = None
         self.host_chirp_packets: list[bytes] = []
         self.host_chirp_bytes = 0
+        self.post_chirp_tx_events: list[tuple[int, int]] = []
+        self.post_chirp_se0_gaps: list[int] = []
+        self.func_fs_write_cycles: list[int] = []
         self.hs_active = False
 
         # USB packet logs
@@ -195,7 +199,7 @@ class BehavioralUSB3317HackRF:
             self.rx_queue.append(("DATA", (crc >> 8) & 0xFF))
         self.rx_queue.append(("RXCMD", rxcmd_idle))
 
-    def trigger_disconnect_and_reattach(self) -> None:
+    def trigger_disconnect_and_reattach(self, *, queue_rxcmd: bool = True) -> None:
         """Simulate physical HackRF cable unplug (HostDisconnect RXCMD) followed by re-attach."""
         self.hs_active = False
         self.dev_addr = 0
@@ -204,7 +208,10 @@ class BehavioralUSB3317HackRF:
         self.ep1_toggle = 0
         self.ep1_pending_pkt = None
         self.linestate = 0
-        self._queue_rxcmd(linestate=0, rx_event=2)  # HostDisconnect = 2'b10
+        self.host_chirp_end_cycle = None
+        self.post_chirp_tx_events = []
+        if queue_rxcmd:
+            self._queue_rxcmd(linestate=0, rx_event=2)  # HostDisconnect = 2'b10
         self.phy_state = "DISCONNECTED_WAIT_FS"
         self.state_timer = 0
 
@@ -260,6 +267,8 @@ class BehavioralUSB3317HackRF:
             # NOPID transmit during HS Chirp K/J
             self.host_chirp_packets.append(bytes(data))
             self.host_chirp_bytes += len(data)
+            self.host_chirp_end_cycle = self.cycle
+            self.post_chirp_tx_events = []
             return
 
         if pid4 == PID_SOF:
@@ -499,6 +508,8 @@ class BehavioralUSB3317HackRF:
             elif dir_cur == 0:
                 if not self.tx_active:
                     if oe and (txd != 0x00) and not stp:
+                        if self.phy_state == "WAIT_HOST_CHIRP" and self.host_chirp_end_cycle is not None:
+                            self.post_chirp_tx_events.append((self.cycle, txd))
                         cmd_code = (txd >> 6) & 0x3
                         if cmd_code == 2:
                             self.tx_active = True
@@ -536,6 +547,8 @@ class BehavioralUSB3317HackRF:
                                 xcvr = val & 0x3
                                 term = (val >> 2) & 0x1
                                 opmode = (val >> 3) & 0x3
+                                if xcvr == 1 and term == 1 and opmode == 0:
+                                    self.func_fs_write_cycles.append(self.cycle)
                                 if self.phy_state == "DISCONNECTED_WAIT_FS" and xcvr == 1 and term == 1 and opmode == 0:
                                     self.phy_state = "WAIT_ATTACH"
                                     self.state_timer = 0
@@ -545,6 +558,10 @@ class BehavioralUSB3317HackRF:
                                     self.state_timer = 0
                                 elif self.phy_state == "WAIT_HOST_CHIRP" and xcvr == 0 and term == 0 and opmode == 0:
                                     self.hs_reset_end_cycle = self.cycle
+                                    if self.host_chirp_end_cycle is not None and self.post_chirp_tx_events:
+                                        self.post_chirp_se0_gaps.append(
+                                            self.post_chirp_tx_events[0][0] - self.host_chirp_end_cycle
+                                        )
                                     self.hs_active = True
                                     self.phy_state = "HS_ACTIVE"
                         else:
@@ -659,6 +676,23 @@ async def test_ulpi_hackrf_bringup_enum_stream_and_agc(dut):
         f"USB 2.0 HS Reset duration {reset_dur} cycles < RESET_HOLD_CYCLES (200)!"
     )
 
+    # Verify USB 2.0 §7.1.7.5 post-chirp SE0 idle period (T_DCHSE0: 100..500 us; sim >= 40 cycles)
+    assert phy.host_chirp_end_cycle is not None, "Host Chirp completion cycle not recorded!"
+    assert len(phy.post_chirp_tx_events) >= 1, "No FUNC_CTRL HS normal write observed after Host Chirp!"
+    first_post_chirp_cycle, first_post_chirp_cmd = phy.post_chirp_tx_events[0]
+    assert first_post_chirp_cmd == 0x84, (
+        f"First ULPI TX after Host Chirp must be FUNC_CTRL reg write (0x84), got {first_post_chirp_cmd:#04x}"
+    )
+    se0_idle_cycles = first_post_chirp_cycle - phy.host_chirp_end_cycle
+    assert se0_idle_cycles >= 40, (
+        f"USB 2.0 §7.1.7.5 violation: post-chirp SE0 idle gap was only {se0_idle_cycles} cycles "
+        f"(expected >= 40 cycles; hardware default T_DCHSE0 = 100..500 us)!"
+    )
+    assert phy.sof_cycles[0] > phy.hs_reset_end_cycle > phy.host_chirp_end_cycle + 40, (
+        f"First SOF ({phy.sof_cycles[0]}) or HS normal write ({phy.hs_reset_end_cycle}) "
+        f"violated post-chirp SE0 idle period after chirp end ({phy.host_chirp_end_cycle})!"
+    )
+
     assert phy.hs_active and int(dut.hs_connected.value) == 1, "USB 2.0 HS mode not established!"
     func_writes = [v for _, a, v in phy.reg_writes if a == 0x04]
     final_func = func_writes[-1]
@@ -752,6 +786,7 @@ async def test_ulpi_hackrf_bringup_enum_stream_and_agc(dut):
 
     # 6. Verify USB HostDisconnect recovery & automatic re-enumeration
     pkts_pre_disc = int(dut.rx_pkt_count.value)
+    disc_cycle = phy.cycle
     phy.trigger_disconnect_and_reattach()
     saw_drop = False
     for _ in range(30_000):
@@ -763,6 +798,100 @@ async def test_ulpi_hackrf_bringup_enum_stream_and_agc(dut):
     assert saw_drop and int(dut.hackrf_ready.value) == 1 and int(dut.rx_pkt_count.value) >= pkts_pre_disc + 2, (
         f"HostDisconnect recovery failed: saw_drop={saw_drop}, hs={int(dut.hs_connected.value)}, "
         f"ready={int(dut.hackrf_ready.value)}, pkts={int(dut.rx_pkt_count.value)}"
+    )
+    assert any(c > disc_cycle for c in phy.func_fs_write_cycles), (
+        "Host did not write FUNC_CTRL=0x45 (FS attach detect) after HostDisconnect!"
+    )
+    assert len(phy.post_chirp_se0_gaps) >= 2 and phy.post_chirp_se0_gaps[-1] >= 40, (
+        f"Re-enumeration after HostDisconnect violated post-chirp SE0 idle gap: {phy.post_chirp_se0_gaps}"
+    )
+
+
+@cocotb.test()
+async def test_host_disconnect_during_txs_stp_race(dut):
+    """Regression: HostDisconnect coinciding with tx_state==TXS_STP must NOT consume stale tx_done or skip FUNC_CTRL=0x45."""
+    from cocotb.handle import Force, Release
+
+    cocotb.start_soon(Clock(dut.ref_clk, 37.038, unit="ns").start())
+    phy = BehavioralUSB3317HackRF(dut, inject_stress=False)
+    cocotb.start_soon(phy.run())
+
+    dut.rst_n.value = 0
+    dut.ch_freq_mhz.value = 5658
+    dut.tune_req.value = 0
+    dut.amp_enable.value = 0
+    dut.amp_req.value = 0
+    dut.agc_lna_db.value = 24
+    dut.agc_vga_db.value = 20
+    dut.agc_req.value = 0
+
+    for _ in range(10):
+        await RisingEdge(dut.ref_clk)
+    dut.rst_n.value = 1
+
+    for _ in range(200):
+        await RisingEdge(dut.ref_clk)
+        if dut.ulpi_rst.value.is_resolvable and int(dut.ulpi_rst.value) == 1:
+            break
+    else:
+        raise AssertionError("ulpi_rst never released!")
+
+    # Wait until HackRF is streaming EP1 IN bulk packets
+    for _ in range(30_000):
+        await RisingEdge(dut.ulpi_clk)
+        if int(dut.hackrf_ready.value) == 1 and int(dut.rx_pkt_count.value) >= 1:
+            break
+    else:
+        raise AssertionError("Failed to reach EP1 IN streaming before disconnect race test!")
+
+    # Wait for exact cycle where an in-flight USB TX enters TXS_STP (tx_state == 5)
+    for _ in range(5_000):
+        await RisingEdge(dut.ulpi_clk)
+        await ReadOnly()
+        if int(dut.hs_connected.value) == 1 and int(dut.tx_state.value) == 5:
+            break
+    else:
+        raise AssertionError("Never observed tx_state == TXS_STP while hs_connected == 1!")
+
+    pkts_pre_disc = int(dut.rx_pkt_count.value)
+    disc_cycle = phy.cycle
+
+    # Inject HostDisconnect on the EXACT cycle tx_state == TXS_STP while ulpi_dir=1
+    # (as during an RXCMD), reproducing the stale tx_done race in ST_WR_FUNC_FS!
+    await Timer(1, unit="ns")
+    phy.trigger_disconnect_and_reattach(queue_rxcmd=False)
+    dut.host_disc_pulse.value = Force(1)
+    dut.ulpi_dir.value = Force(1)
+    await RisingEdge(dut.ulpi_clk)
+    await Timer(1, unit="ns")
+    dut.host_disc_pulse.value = Release()
+    await RisingEdge(dut.ulpi_clk)
+    await Timer(1, unit="ns")
+    dut.ulpi_dir.value = Release()
+
+    # After disconnect, FSM must NOT jump to ST_WAIT_ATTACH (3) before FUNC_CTRL=0x45 completes!
+    await ReadOnly()
+    assert int(dut.state.value) != 3, (
+        "RACE BUG: HostDisconnect during tx_state==TXS_STP consumed stale tx_done and jumped directly "
+        "to ST_WAIT_ATTACH without writing FUNC_CTRL=0x45!"
+    )
+
+    # Verify FUNC_CTRL=0x45 is actually written to the PHY and full re-enumeration completes!
+    saw_drop = False
+    for _ in range(30_000):
+        await RisingEdge(dut.ulpi_clk)
+        if int(dut.hs_connected.value) == 0:
+            saw_drop = True
+        if saw_drop and int(dut.hackrf_ready.value) == 1 and int(dut.rx_pkt_count.value) >= pkts_pre_disc + 2:
+            break
+
+    assert any(c > disc_cycle for c in phy.func_fs_write_cycles), (
+        "RACE BUG: HostDisconnect during tx_state==TXS_STP consumed stale tx_done and skipped FUNC_CTRL=0x45 write!"
+    )
+    assert saw_drop and int(dut.hackrf_ready.value) == 1 and int(dut.rx_pkt_count.value) >= pkts_pre_disc + 2, (
+        f"HostDisconnect during TXS_STP failed to recover & re-enumerate: saw_drop={saw_drop}, "
+        f"phy_state={phy.phy_state}, hs={int(dut.hs_connected.value)}, ready={int(dut.hackrf_ready.value)}, "
+        f"pkts={int(dut.rx_pkt_count.value)}"
     )
 
 
