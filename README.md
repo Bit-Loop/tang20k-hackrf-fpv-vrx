@@ -106,7 +106,7 @@ Decoded bit-for-bit directly from physical `135 MHz` DDR serialized `tmds_d_p/n[
 
 | Testbench | Verified Behavior & Measured Metrics | Result |
 | :--- | :--- | :--- |
-| `test_ulpi_hackrf_host` | Real `USB3317` `RESETB`/`CLKOUT` gating (`ulpi_clk` stopped when `ulpi_rst=0`, released by `27 MHz` `ref_clk`), single unbroken `NOPID` HS K-J-K-J-K-J chirp (`>= T_DRST`), unbroken `125 us` `SOF` across `>125 us` `SET_FREQ` NAK storms, `VID=0x1d50/PID=0x6089` check, spec-compliant `NYET`/`NAK` Control-OUT, `0xC0` Control-IN on `19`/`20`, `-2.5 MHz` LO offset on `16`, RX CRC16 + duplicate-toggle `EP1 IN` filtering, simultaneous `SOF+AGC+Tune+Amp` race, and `HostDisconnect` re-enumeration | **PASS** |
+| `test_ulpi_hackrf_host` | Real `USB3317` `RESETB`/`CLKOUT` gating (`ulpi_clk` stopped when `ulpi_rst=0`, released by `27 MHz` `ref_clk`), single unbroken `NOPID` HS K-J-K-J-K-J chirp (`>= T_DRST`) + USB 2.0 §7.1.7.5 post-chirp SE0 idle period (`T_DCHSE0` = `250 us` default), unbroken `125 us` `SOF` across `>125 us` `SET_FREQ` NAK storms, `VID=0x1d50/PID=0x6089` check, spec-compliant `NYET`/`NAK` Control-OUT, `0xC0` Control-IN on `19`/`20`, `-2.5 MHz` LO offset on `16`, RX CRC16 + duplicate-toggle `EP1 IN` filtering, simultaneous `SOF+AGC+Tune+Amp` race, and `HostDisconnect` re-enumeration (including `tx_state == TXS_STP` race regression) | **PASS** |
 | `test_fpga_agc` (`fpga_rf_agc` + `video_sync_agc`) | 60 dB step power sweep: mild `+1.5 dB` FM overload steps gently (no false `-48 dB` slam), mid-window `+60 dB` near-field overload clears clipping in `< 4 ms` (strict `VGA -> 16 dB` before `LNA` invariant), Friis LNA-first weak ramp (`LNA -> 32 dB` before `VGA > 20 dB`), zero oscillation in `[32..88]` deadband, `>= 2 ms` cooldown; baseband `video_sync_agc` normalizes active luma within `±3%` across `±30%` FM deviation shifts | **PASS** |
 | `test_fm_demod` | Zero-IF DC spike rejection **`> 150 dB`** (gate `> 35 dB`), CORDIC FM demod correlation **`0.999+`** vs Python golden reference (gate `> 0.96`), AM multipath dip immunity, zero overflow across full-scale `[-128, 127]` IQ | **PASS** |
 | `test_sync_separator` | NTSC (525i/240p) flywheel lock held continuously through `-3 dB SNR` heavy static burst (zero spurious HSYNC period glitches) + automatic switchover to PAL (625i/288p) detection | **PASS** |
@@ -123,14 +123,14 @@ Synthesized, placed, routed, and packed with the open-source flow (`yosys` + `ne
 
 | Resource / Clock | Used / Achieved | Available / Required | Utilization / Margin | Gate |
 | :--- | :---: | :---: | :---: | :---: |
-| **LUT4** | `7,228` (`+ 5,228 ALU`) | `20,736` | `34.86%` (`60.07%` combined) | `< 80%` **PASS** |
+| **LUT4** | `7,166` (`+ 5,252 ALU`) | `20,736` | `34.56%` (`59.89%` combined) | `< 80%` **PASS** |
 | **DFF (Registers)** | `4,049` | `15,552` | `26.04%` | **PASS** |
 | **BSRAM (18 Kb)** | `3` (`2 DPB + 1 DPX9B`) | `46` | `6.52%` | `<= 46` **PASS** |
 | **MULT18X18 (DSP)** | `5` (`4 FM + 1 Video AGC`) | `48` | `10.42%` | `<= 48` **PASS** |
 | **rPLL / CLKDIV / OSER10** | `1 / 1 / 4` | `2 / 8 / 384` | — | **PASS** |
-| **`ulpi_clk` (USB + DSP + AGC)** | **`65.52 MHz`** | `60.00 MHz` | `+9.2%` (`+1.40 ns` slack) | **PASS** |
-| **`pix_clk` (HDMI + OSD)** | **`49.15 MHz`** | `27.00 MHz` | `+82.0%` | **PASS** |
-| **`clk_27m` (`ref_clk` -> `ulpi_rst`)** | **`269.91 MHz`** | `27.00 MHz` | `+899.7%` | **PASS** |
+| **`ulpi_clk` (USB + DSP + AGC)** | **`62.29 MHz`** | `60.00 MHz` | `+3.8%` (`+0.61 ns` slack) | **PASS** |
+| **`pix_clk` (HDMI + OSD)** | **`48.48 MHz`** | `27.00 MHz` | `+79.6%` | **PASS** |
+| **`clk_27m` (`ref_clk` -> `ulpi_rst`)** | **`270.93 MHz`** | `27.00 MHz` | `+903.4%` | **PASS** |
 | **Bitstream (`build/tang20k_fpv_vrx.fs`)** | `7,261,512 bytes` | `GW2A-18C` | Packed & verified | **PASS** |
 
 ---
@@ -228,7 +228,8 @@ tang20k-hackrf-fpv-vrx/
 │       ├── tmds_encoder.v              # DVI/HDMI 8b/10b DC-balanced TMDS encoder
 │       └── hdmi_tx_top.v               # Zero-blue-screen free-running HDMI TX (OSER10 + TLVDS_OBUF)
 ├── constraints/
-│   ├── tang_primer_20k_dock.cst        # Ground-truth Sipeed Tang Primer 20K Dock pinout
+│   ├── tang_primer_20k_dock.cst        # Ground-truth Sipeed Tang Primer 20K Dock pinout (nextpnr-himbaechel)
+│   ├── tang_primer_20k_dock_gowin.cst  # Native Gowin EDA pinout (Sipeed paired G16,H15 TLVDS syntax)
 │   └── tang_primer_20k_dock.sdc        # Multi-domain timing constraints (60 / 27 / 135 MHz)
 ├── tests/
 │   ├── golden/                         # Python NTSC/PAL + wideband FM + 60 dB fading golden RF model
