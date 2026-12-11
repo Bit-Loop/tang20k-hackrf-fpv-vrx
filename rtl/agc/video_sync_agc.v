@@ -16,7 +16,7 @@
 `timescale 1ns / 1ps
 
 module video_sync_agc #(
-    parameter integer LINE_SAMPLES_NOM = 636  // 10 MSPS nominal scanline length (NTSC=636, PAL=640)
+    parameter integer LINE_SAMPLES_NOM = 644  // >= both NTSC (635.56) and PAL (640.0) @ 10 MSPS
 ) (
     input  wire               clk,
     input  wire               rst_n,

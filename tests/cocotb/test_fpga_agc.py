@@ -52,12 +52,18 @@ async def cocotb_rf_agc_60db_sweep(dut):
     gain_history: list[tuple[int, int, int]] = []  # (cycle, lna, vga)
     commit_cycles: list[int] = []
     lna_first_violations: list[str] = []
+    vga_first_backoff_violations: list[str] = []
 
     cycle = 0
     phase = 0.0
     phase_inc = 2.0 * math.pi * (2.5 / 20.0)  # +2.5 MHz carrier
 
-    async def step_rf(num_iq_samples: int, input_dbfs: float, track_lna_first: bool = False):
+    async def step_rf(
+        num_iq_samples: int,
+        input_dbfs: float,
+        track_lna_first: bool = False,
+        fm_sweep: bool = False,
+    ):
         """Drive num_iq_samples at 20 MSPS (1 sample per 20 MHz cycle)."""
         nonlocal cycle, phase, active_lna, active_vga, ep0_pending, ep0_timer
         nonlocal ep0_target_lna, ep0_target_vga
@@ -71,9 +77,16 @@ async def cocotb_rf_agc_60db_sweep(dut):
             amp = 96.0 * (10.0 ** ((input_dbfs + total_gain_db) / 20.0))
             iv = int(max(-128, min(127, round(amp * math.cos(phase)))))
             qv = int(max(-128, min(127, round(amp * math.sin(phase)))))
-            phase += phase_inc
+            if fm_sweep:
+                # Realistic wideband FM carrier (+/-3 MHz deviation around +2.5 MHz IF)
+                inst_inc = 2.0 * math.pi * ((2.5 + 3.0 * math.sin(2.0 * math.pi * s / 512.0)) / 20.0)
+                phase += inst_inc
+            else:
+                phase += phase_inc
             if phase > 2.0 * math.pi:
                 phase -= 2.0 * math.pi
+            elif phase < 0.0:
+                phase += 2.0 * math.pi
 
             is_clip = (abs(iv) >= 116) or (abs(qv) >= 116)
             if is_clip:
@@ -113,6 +126,12 @@ async def cocotb_rf_agc_60db_sweep(dut):
                     lna_first_violations.append(
                         f"Cycle {cycle}: VGA raised to {req_vga} dB while LNA={req_lna} dB (< 32 dB)"
                     )
+                # On EVERY downward gain step, VGA must NEVER drop below 16 dB while LNA > 0!
+                if (req_lna + req_vga) < (active_lna + active_vga):
+                    if req_vga < 16 and req_lna > 0:
+                        vga_first_backoff_violations.append(
+                            f"Cycle {cycle}: VGA dropped to {req_vga} dB (<16) while LNA={req_lna} dB (>0)"
+                        )
                 gain_history.append((cycle, req_lna, req_vga))
                 ep0_pending = True
                 ep0_timer = 600  # 30 us EP0 USB Control-IN transaction time @ 20 MHz
@@ -137,10 +156,31 @@ async def cocotb_rf_agc_60db_sweep(dut):
         f"history={gain_history[-5:]}"
     )
 
-    # 3. Sudden +60 dB near-field saturation step (-68 dBFS -> -8 dBFS):
+    # 2b. Mild +1.5 dB over-FS FM overload probe (regression test against false -48 dB slam!):
+    #     Compute input level ~+1.5 dB above full scale (amp ~ 152) with swept wideband FM carrier.
+    #     AGC must step down gently (-6/-8 dB), NOT slam by -32/-48 dB into noise-floor blackout!
+    gain_before_mild = active_lna + active_vga
+    mild_input_dbfs = 4.0 - gain_before_mild  # amp = 96 * 10^(4/20) = 152 (+1.5 dB over 127 FS)
+    await step_rf(num_iq_samples=220_000, input_dbfs=mild_input_dbfs, fm_sweep=True)
+    gain_after_mild = active_lna + active_vga
+    mild_drop_db = gain_before_mild - gain_after_mild
+    assert 4 <= mild_drop_db <= 16, (
+        f"Mild +1.5 dB FM overload caused excessive/missing backoff ({mild_drop_db} dB drop; "
+        f"before={gain_before_mild} dB, after={gain_after_mild} dB)! Must NOT slam -48 dB!"
+    )
+    mag_mild = int(dut.rssi_mag_avg.value)
+    assert 32 <= mag_mild <= 88, (
+        f"Mild +1.5 dB FM overload failed to settle cleanly inside deadband: mag_avg={mag_mild}"
+    )
+
+    # Return to weak signal (-68 dBFS -> LNA=40, high VGA) with odd mid-window phase (+7,000 samples)
+    # before sudden +60 dB near-field saturation step to prove rolling sub-window has zero blindspot!
+    await step_rf(num_iq_samples=357_000, input_dbfs=-68.0)
+
+    # 3. Sudden +60 dB near-field saturation step (-68 dBFS -> -8 dBFS) arriving mid-window:
     #    Assert clipping clears in < 4.0 ms (80,000 IQ samples @ 20 MSPS)!
     commits_before_step = len(commit_cycles)
-    _, first_clean_iq = await step_rf(num_iq_samples=160_000, input_dbfs=-8.0)
+    _, first_clean_iq = await step_rf(num_iq_samples=160_000, input_dbfs=-8.0, fm_sweep=True)
     assert first_clean_iq is not None, (
         f"Clipping never cleared after +60 dB step! final LNA={active_lna}, VGA={active_vga}"
     )
@@ -148,6 +188,9 @@ async def cocotb_rf_agc_60db_sweep(dut):
     assert clear_time_ms < 4.0, (
         f"Clipping took {clear_time_ms:.2f} ms to clear (must be < 4.0 ms)! "
         f"history={gain_history[commits_before_step:]}"
+    )
+    assert not vga_first_backoff_violations, (
+        "VGA-down-to-16dB-first priority violated: " + "; ".join(vga_first_backoff_violations)
     )
 
     # Verify cooldown >= 2.0 ms (40,000 cycles @ 20 MHz) between every consecutive EP0 commit!
