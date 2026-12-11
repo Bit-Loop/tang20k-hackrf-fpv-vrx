@@ -1,0 +1,91 @@
+name: CI — RTL Verification & Gowin GW2A-18C Bitstream Synthesis
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  OSS_CAD_TAG: "2026-12-10"
+  OSS_CAD_DATE: "20261210"
+
+jobs:
+  test:
+    name: RTL Simulation & Cocotb TDD Suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache OSS CAD Suite
+        id: cache-oss-cad
+        uses: actions/cache@v4
+        with:
+          path: ~/oss-cad-suite
+          key: oss-cad-suite-${{ runner.os }}-${{ env.OSS_CAD_DATE }}
+
+      - name: Install OSS CAD Suite (iverilog, verilator, yosys, nextpnr, gowin_pack)
+        if: steps.cache-oss-cad.outputs.cache-hit != 'true'
+        run: |
+          curl -fSL -o oss-cad-suite.tgz \
+            "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/${OSS_CAD_TAG}/oss-cad-suite-linux-x64-${OSS_CAD_DATE}.tgz"
+          tar -xzf oss-cad-suite.tgz -C "$HOME"
+          rm -f oss-cad-suite.tgz
+
+      - name: Setup Python virtual environment & test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-venv python3-dev build-essential
+          python3 -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install "cocotb>=2.0" "pytest>=8.0" "numpy>=1.26" "scipy>=1.12" "Pillow>=10.0"
+
+      - name: Run full verification suite (make test)
+        run: |
+          export PATH="$HOME/oss-cad-suite/bin:$PATH"
+          make test
+
+      - name: Upload decoded TMDS simulation frame
+        uses: actions/upload-artifact@v4
+        with:
+          name: decoded-tmds-frame
+          path: artifacts/decoded_frame.png
+          if-no-files-found: error
+
+  synth:
+    name: Gowin GW2A-LV18PG256C8/I7 Synthesis, P&R & Bitstream Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache OSS CAD Suite
+        id: cache-oss-cad
+        uses: actions/cache@v4
+        with:
+          path: ~/oss-cad-suite
+          key: oss-cad-suite-${{ runner.os }}-${{ env.OSS_CAD_DATE }}
+
+      - name: Install OSS CAD Suite
+        if: steps.cache-oss-cad.outputs.cache-hit != 'true'
+        run: |
+          curl -fSL -o oss-cad-suite.tgz \
+            "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/${OSS_CAD_TAG}/oss-cad-suite-linux-x64-${OSS_CAD_DATE}.tgz"
+          tar -xzf oss-cad-suite.tgz -C "$HOME"
+          rm -f oss-cad-suite.tgz
+
+      - name: Run FPGA synthesis, place-and-route, bitstream pack & gate (make synth)
+        run: make synth
+
+      - name: Upload Tang Primer 20K bitstream (.fs) & P&R reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: tang20k-fpv-vrx-bitstream
+          path: |
+            build/tang20k_fpv_vrx.fs
+            build/pnr_report.json
+            build/nextpnr.log
+          if-no-files-found: error
