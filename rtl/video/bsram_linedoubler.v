@@ -36,7 +36,15 @@ module bsram_linedoubler #(
     output wire [1:0] dbg_rd_slot
 );
     // 4 lines x 1024 pixels x 8-bit dual-port BSRAM (32 Kbit = 2x Gowin SDPB)
+    // Gowin BSRAM initializes to zero at configuration; guard sim init with SYNTHESIS macro.
     reg [7:0] line_mem [0:4095];
+`ifndef SYNTHESIS
+    integer init_i;
+    initial begin
+        for (init_i = 0; init_i < 4096; init_i = init_i + 1)
+            line_mem[init_i] = 8'd0;
+    end
+`endif
 
     // -------------------------------------------------------------------------
     // Write Domain (wr_clk): 10 MSPS -> 13.5 MHz (720 px/line) Resampling Writer

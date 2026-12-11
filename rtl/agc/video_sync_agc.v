@@ -43,17 +43,21 @@ module video_sync_agc #(
     wire signed [20:0] vin_s21      = video_in;
     wire signed [20:0] vold_s21     = box_delay[15];
     wire signed [20:0] box_sum_next = box_sum + vin_s21 - vold_s21;
-    wire signed [15:0] v_box16      = $signed(box_sum_next[19:4]);
+    // Registered boxcar average (isolates 21-bit adder from line min/max & back-porch comparators)
+    wire signed [15:0] v_box16      = $signed(box_sum[19:4]);
 
     // -------------------------------------------------------------------------
     // Per-Line Sync-Tip Min, Max, & Gated Back-Porch Blanking Tracker
     // -------------------------------------------------------------------------
     reg [9:0]         line_cnt;
     reg               seeded;
+    reg               line_end_d1;
     reg signed [15:0] line_min;
     reg signed [15:0] line_max;
     reg signed [15:0] prev_min;
     reg signed [15:0] prev_max;
+    reg signed [16:0] sync_lo_thr_r;
+    reg signed [16:0] sync_hi_thr_r;
 
     localparam [1:0] BP_WAIT_SYNC = 2'd0;
     localparam [1:0] BP_IN_SYNC   = 2'd1;
@@ -66,12 +70,10 @@ module video_sync_agc #(
     reg signed [15:0] line_blank;
     reg               line_blank_valid;
 
-    // Pure signed extension & thresholds (12.5% and 25% of previous line span)
+    // Pure signed extension & thresholds (updated once per scanline via line_end_d1)
     wire signed [16:0] prev_min_s17 = prev_min;
     wire signed [16:0] prev_max_s17 = prev_max;
     wire signed [16:0] prev_span    = prev_max_s17 - prev_min_s17;
-    wire signed [16:0] sync_lo_thr  = prev_min_s17 + (prev_span >>> 3);
-    wire signed [16:0] sync_hi_thr  = prev_min_s17 + (prev_span >>> 2);
     wire signed [16:0] v_box16_s17  = v_box16;
 
     // -------------------------------------------------------------------------
@@ -94,10 +96,12 @@ module video_sync_agc #(
 
     // -------------------------------------------------------------------------
     // Hardware 18x18 Multiplier Datapath (Active Video & Normalized Composite)
+    // Stage 0: Register (video_in - v_blank_est) -> Stage 1: MULT18X18 -> Stage 2: Clamp
     // -------------------------------------------------------------------------
     wire signed [16:0] video_in_s17    = video_in;
     wire signed [16:0] v_blank_est_s17 = v_blank_est;
-    wire signed [17:0] mult_a          = video_in_s17 - v_blank_est_s17;
+    reg  signed [17:0] mult_a_r;
+    reg                mult_a_v;
     wire signed [17:0] mult_b          = $signed({2'b00, gain_q14});
     reg  signed [35:0] mult_p;
     reg                mult_v;
@@ -119,9 +123,11 @@ module video_sync_agc #(
     wire signed [16:0] next_blank_w = seeded ? (line_blank_valid ? (vblank_s17 + ((blank_cand - vblank_s17) >>> 1))
                                                                  : vblank_s17)
                                              : blank_cand;
-    wire signed [17:0] next_blank_s18 = next_blank_w;
-    wire signed [17:0] next_sync_s18  = next_sync_w;
-    wire signed [17:0] depth_raw      = next_blank_s18 - next_sync_s18;
+
+    // Computed on line_end_d1 directly from registered v_blank_est and v_sync_est
+    wire signed [17:0] vblank_s18     = v_blank_est;
+    wire signed [17:0] vsync_s18      = v_sync_est;
+    wire signed [17:0] depth_raw      = vblank_s18 - vsync_s18;
     wire [15:0]        depth_clamped  = (depth_raw < 18'sd64)    ? 16'd64 :
                                         (depth_raw > 18'sd30000) ? 16'd30000 : depth_raw[15:0];
 
@@ -134,10 +140,13 @@ module video_sync_agc #(
             box_sum          <= 21'sd0;
             line_cnt         <= 10'd0;
             seeded           <= 1'b0;
+            line_end_d1      <= 1'b0;
             line_min         <= 16'sd32767;
             line_max         <= -16'sd32768;
             prev_min         <= -16'sd4000;
             prev_max         <= 16'sd10000;
+            sync_lo_thr_r    <= -17'sd2250;
+            sync_hi_thr_r    <= -17'sd500;
             bp_state         <= BP_WAIT_SYNC;
             bp_timer         <= 6'd0;
             bp_acc           <= 21'sd0;
@@ -155,18 +164,27 @@ module video_sync_agc #(
             div_quot         <= 16'd0;
             div_start        <= 1'b0;
             div_den_in       <= 16'd4000;
+            mult_a_r         <= 18'sd0;
+            mult_a_v         <= 1'b0;
             mult_p           <= 36'sd0;
             mult_v           <= 1'b0;
             out_valid        <= 1'b0;
             luma_out         <= 8'd0;
             comp_norm_out    <= 16'sd0;
         end else begin
-            div_start <= 1'b0;
+            div_start   <= 1'b0;
+            line_end_d1 <= 1'b0;
 
-            // Pipeline Stage 1: 18x18 Hardware Multiply
-            mult_v <= in_valid;
+            // Pipeline Stage 0: Register DC-clamped difference before MULT18X18
+            mult_a_v <= in_valid;
             if (in_valid) begin
-                mult_p <= mult_a * mult_b;
+                mult_a_r <= video_in_s17 - v_blank_est_s17;
+            end
+
+            // Pipeline Stage 1: 18x18 Hardware Multiply (pure FF -> MULT18X18 -> FF)
+            mult_v <= mult_a_v;
+            if (mult_a_v) begin
+                mult_p <= mult_a_r * mult_b;
             end
 
             // Pipeline Stage 2: Clamp Active Luma & Output Normalized Composite
@@ -185,6 +203,14 @@ module video_sync_agc #(
                     luma_out <= 8'd255;
                 else
                     luma_out <= scaled_rnd[7:0];
+            end
+
+            // Pipelined post-line-end threshold & divider launch (breaks 4-adder chain)
+            if (line_end_d1) begin
+                sync_lo_thr_r <= prev_min_s17 + (prev_span >>> 3);
+                sync_hi_thr_r <= prev_min_s17 + (prev_span >>> 2);
+                div_den_in    <= depth_clamped;
+                div_start     <= 1'b1;
             end
 
             // 22-Cycle Iterative Restoring Divider (runs once per scanline)
@@ -222,21 +248,21 @@ module video_sync_agc #(
                 box_sum <= box_sum_next;
 
                 // Track per-line min/max of 16-sample boxcar (skip initial 16-sample fill)
-                if (line_cnt >= 10'd16 || seeded) begin
+                if (line_cnt >= 10'd17 || seeded) begin
                     if (v_box16 < line_min) line_min <= v_box16;
                     if (v_box16 > line_max) line_max <= v_box16;
                 end
 
-                // Gated Back-Porch Tracker
+                // Gated Back-Porch Tracker (uses registered thresholds)
                 case (bp_state)
                     BP_WAIT_SYNC: begin
-                        if (seeded && (v_box16_s17 <= sync_lo_thr)) begin
+                        if (seeded && (v_box16_s17 <= sync_lo_thr_r)) begin
                             bp_timer <= 6'd1;
                             bp_state <= BP_IN_SYNC;
                         end
                     end
                     BP_IN_SYNC: begin
-                        if (v_box16_s17 > sync_hi_thr) begin
+                        if (v_box16_s17 > sync_hi_thr_r) begin
                             if (bp_timer >= 6'd16) begin
                                 bp_timer <= 6'd0;
                                 bp_state <= BP_DELAY;
@@ -277,8 +303,7 @@ module video_sync_agc #(
                     v_sync_est       <= next_sync_w[15:0];
                     v_blank_est      <= next_blank_w[15:0];
                     seeded           <= 1'b1;
-                    div_den_in       <= depth_clamped;
-                    div_start        <= 1'b1;
+                    line_end_d1      <= 1'b1;
                     line_min         <= 16'sd32767;
                     line_max         <= -16'sd32768;
                     line_blank_valid <= 1'b0;

@@ -52,6 +52,10 @@ module sync_separator (
     wire signed [16:0] lpf_sum       = $signed(box8_now) + $signed(box8_prev);
     wire signed [15:0] lpf_out       = $signed(lpf_sum[16:1]);
 
+    // Pipeline Stage 1 -> Stage 2 register (isolates LPF adders from slicer & flywheel PLL)
+    reg                lpf_valid_r;
+    reg signed [15:0]  lpf_out_r;
+
     // -------------------------------------------------------------------------
     // Stage 2: 50% Sync-Depth Slicer & Pulse-Width Qualifier
     // -------------------------------------------------------------------------
@@ -67,7 +71,7 @@ module sync_separator (
     wire signed [16:0] thr_sum   = tip_s17 + blk_s17;
     wire signed [15:0] slice_thr = $signed(thr_sum[16:1]);
 
-    wire raw_sync = (depth_s17 > 17'sd24) && (lpf_out < slice_thr);
+    wire raw_sync = (depth_s17 > 17'sd24) && (lpf_out_r < slice_thr);
 
     reg [8:0] sync_low_cnt;
     reg       hsync_cand_fired;
@@ -83,30 +87,34 @@ module sync_separator (
     reg [4:0]   lock_conf;
     reg         got_sync_line;
 
+    // 2-stage pipelined HSYNC phase nudge (captures err_q4 on hit, applies nudge next sample)
+    reg                nudge_pend;
+    reg signed [14:0]  nudge_err_q4;
+
     // VSYNC refractory and NTSC/PAL voting
     reg [9:0]   lines_since_vsync;
     reg [2:0]   ntsc_votes;
     reg [2:0]   pal_votes;
 
-    // Compute signed phase error relative to H_TARGET_Q4 wrapped to [-H_PER/2, +H_PER/2]
+    // Stage 3A: Signed phase error relative to H_TARGET_Q4 wrapped to [-H_PER/2, +H_PER/2]
     wire signed [14:0] h_phase_s15 = $signed({1'b0, h_phase_q4});
     wire signed [14:0] h_per_s15   = $signed({1'b0, h_period_q4});
     wire signed [14:0] h_half_s15  = $signed({2'b00, h_period_q4[13:1]});
     wire signed [14:0] err_raw     = h_phase_s15 - H_TARGET_Q4;
     wire signed [14:0] err_q4      = (err_raw >  h_half_s15) ? (err_raw - h_per_s15) :
                                      (err_raw < -h_half_s15) ? (err_raw + h_per_s15) : err_raw;
-    wire [14:0]        abs_err_q4  = err_q4[14] ? (-err_q4) : err_q4;
 
     wire [13:0] h_phase_step = h_phase_q4 + 14'd16;
     wire        h_wrap       = (h_phase_step >= h_period_q4);
 
+    // Stage 3B: Registered phase-error gate & nudge computation
+    wire [14:0]        abs_err_r      = nudge_err_q4[14] ? (-nudge_err_q4) : nudge_err_q4;
+    wire signed [14:0] corr_step_r    = nudge_err_q4 >>> 2;
+    wire signed [14:0] phase_nudged_r = $signed({1'b0, h_phase_step}) - corr_step_r;
+
     // Back-porch measurement window (samples 60..75 = 6.0..7.5 us after flywheel HSYNC)
     wire [9:0]  h_samp       = h_phase_q4[13:4];
     wire        in_bp_win    = (h_samp >= 10'd60) && (h_samp < 10'd76);
-
-    // Phase correction computation
-    wire signed [14:0] corr_step   = err_q4 >>> 2;
-    wire signed [14:0] phase_nudged = $signed({1'b0, h_phase_step}) - corr_step;
 
     // Line-end IIR tracker updates
     wire signed [16:0] lmin_s17     = line_min_lpf;
@@ -120,6 +128,8 @@ module sync_separator (
                 box8[i] <= 16'sd0;
             box8_sum          <= 20'sd0;
             box8_prev         <= 16'sd0;
+            lpf_valid_r       <= 1'b0;
+            lpf_out_r         <= 16'sd0;
             sync_tip_lvl      <= -16'sd102; // Nominal normalized -40 IRE
             blank_lvl         <= 16'sd0;    // Nominal normalized 0 IRE
             line_min_lpf      <= 16'sd32767;
@@ -131,6 +141,8 @@ module sync_separator (
             h_phase_q4        <= 14'd0;
             lock_conf         <= 5'd0;
             got_sync_line     <= 1'b0;
+            nudge_pend        <= 1'b0;
+            nudge_err_q4      <= 15'sd0;
             sync_locked       <= 1'b0;
             is_pal            <= 1'b0;
             line_num          <= 10'd0;
@@ -145,19 +157,24 @@ module sync_separator (
             hsync_pulse <= 1'b0;
             vsync_pulse <= 1'b0;
 
+            // Stage 1: ~500 kHz LPF (registered output)
+            lpf_valid_r <= in_valid;
             if (in_valid) begin
-                // Update ~500 kHz LPF
                 box8[0] <= comp_in;
                 for (i = 1; i < 8; i = i + 1)
                     box8[i] <= box8[i - 1];
                 box8_sum  <= box8_sum_next;
                 box8_prev <= box8_now;
+                lpf_out_r <= lpf_out;
+            end
 
+            // Stages 2 & 3: Slicer + Flywheel PLL on registered lpf_out_r
+            if (lpf_valid_r) begin
                 // Track per-line min and flywheel back-porch blanking average
-                if (lpf_out < line_min_lpf)
-                    line_min_lpf <= lpf_out;
+                if (lpf_out_r < line_min_lpf)
+                    line_min_lpf <= lpf_out_r;
                 if (in_bp_win && bp_cnt_lpf < 6'd16) begin
-                    bp_sum_lpf <= bp_sum_lpf + $signed(lpf_out);
+                    bp_sum_lpf <= bp_sum_lpf + $signed(lpf_out_r);
                     bp_cnt_lpf <= bp_cnt_lpf + 6'd1;
                 end
 
@@ -208,41 +225,46 @@ module sync_separator (
                     h_phase_q4 <= h_phase_step;
                 end
 
-                // Qualified HSYNC candidate (sync low lasted 20 consecutive samples = 2.0 us)
-                if (raw_sync && sync_low_cnt == 9'd20 && !hsync_cand_fired) begin
-                    hsync_cand_fired <= 1'b1;
+                // Stage 3B: Apply pipelined HSYNC phase nudge captured on previous sample
+                if (nudge_pend) begin
+                    nudge_pend <= 1'b0;
                     if (!sync_locked) begin
-                        // Acquisition mode: snap phase quickly & build lock confidence
-                        if (abs_err_q4 <= 15'd560) begin
+                        if (abs_err_r <= 15'd560) begin
                             got_sync_line <= 1'b1;
                             if (lock_conf < 5'd31)
                                 lock_conf <= lock_conf + 5'd1;
                             if (lock_conf >= 5'd11)
                                 sync_locked <= 1'b1;
-                            if (phase_nudged < 15'sd0)
-                                h_phase_q4 <= phase_nudged[13:0] + h_period_q4;
-                            else if (phase_nudged >= h_per_s15)
-                                h_phase_q4 <= phase_nudged[13:0] - h_period_q4;
+                            if (phase_nudged_r < 15'sd0)
+                                h_phase_q4 <= phase_nudged_r[13:0] + h_period_q4;
+                            else if (phase_nudged_r >= h_per_s15)
+                                h_phase_q4 <= phase_nudged_r[13:0] - h_period_q4;
                             else
-                                h_phase_q4 <= phase_nudged[13:0];
+                                h_phase_q4 <= phase_nudged_r[13:0];
                         end else begin
-                            h_phase_q4 <= H_TARGET_Q4[13:0];
+                            h_phase_q4 <= H_TARGET_Q4[13:0] + 14'd16;
                             lock_conf  <= 5'd1;
                         end
                     end else begin
-                        // Locked flywheel mode: ONLY accept sync edges within +/-35 sample gate
-                        if (abs_err_q4 <= 15'd560) begin
+                        if (abs_err_r <= 15'd560) begin
                             got_sync_line <= 1'b1;
                             if (lock_conf < 5'd31)
                                 lock_conf <= lock_conf + 5'd1;
-                            if (phase_nudged < 15'sd0)
-                                h_phase_q4 <= phase_nudged[13:0] + h_period_q4;
-                            else if (phase_nudged >= h_per_s15)
-                                h_phase_q4 <= phase_nudged[13:0] - h_period_q4;
+                            if (phase_nudged_r < 15'sd0)
+                                h_phase_q4 <= phase_nudged_r[13:0] + h_period_q4;
+                            else if (phase_nudged_r >= h_per_s15)
+                                h_phase_q4 <= phase_nudged_r[13:0] - h_period_q4;
                             else
-                                h_phase_q4 <= phase_nudged[13:0];
+                                h_phase_q4 <= phase_nudged_r[13:0];
                         end
                     end
+                end
+
+                // Stage 3A: Qualified HSYNC candidate (sync low lasted 20 consecutive samples = 2.0 us)
+                if (raw_sync && sync_low_cnt == 9'd20 && !hsync_cand_fired) begin
+                    hsync_cand_fired <= 1'b1;
+                    nudge_pend       <= 1'b1;
+                    nudge_err_q4     <= err_q4;
                 end
 
                 // Qualified VSYNC broad serration pulse (>= 14.0 us = 140 samples low)

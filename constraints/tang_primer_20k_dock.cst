@@ -71,12 +71,20 @@ IO_PORT "ulpi_data[6]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
 IO_LOC  "ulpi_data[7]" R12;
 IO_PORT "ulpi_data[7]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
 
-// --- Onboard HDMI Type-A TX Differential TMDS Lanes (ELVDS_OBUF) ---
-IO_LOC  "tmds_clk_p" G16,H15;
+// --- Onboard HDMI Type-A TX Differential TMDS Lanes (True LVDS TLVDS_OBUF) ---
+IO_LOC  "tmds_clk_p" G16;
 IO_PORT "tmds_clk_p" PULL_MODE=NONE DRIVE=3.5;
-IO_LOC  "tmds_d_p[0]" H14,H16;
+IO_LOC  "tmds_clk_n" H15;
+IO_PORT "tmds_clk_n" PULL_MODE=NONE DRIVE=3.5;
+IO_LOC  "tmds_d_p[0]" H14;
 IO_PORT "tmds_d_p[0]" PULL_MODE=NONE DRIVE=3.5;
-IO_LOC  "tmds_d_p[1]" J15,K16;
+IO_LOC  "tmds_d_n[0]" H16;
+IO_PORT "tmds_d_n[0]" PULL_MODE=NONE DRIVE=3.5;
+IO_LOC  "tmds_d_p[1]" J15;
 IO_PORT "tmds_d_p[1]" PULL_MODE=NONE DRIVE=3.5;
-IO_LOC  "tmds_d_p[2]" K14,K15;
+IO_LOC  "tmds_d_n[1]" K16;
+IO_PORT "tmds_d_n[1]" PULL_MODE=NONE DRIVE=3.5;
+IO_LOC  "tmds_d_p[2]" K14;
 IO_PORT "tmds_d_p[2]" PULL_MODE=NONE DRIVE=3.5;
+IO_LOC  "tmds_d_n[2]" K15;
+IO_PORT "tmds_d_n[2]" PULL_MODE=NONE DRIVE=3.5;

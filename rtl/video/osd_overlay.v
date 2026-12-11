@@ -106,6 +106,31 @@ module osd_overlay (
                            (rssi_mag >= 8'd18)  ? 4'd2 :
                            (rssi_mag >= 8'd8)   ? 4'd1 : 4'd0;
 
+    // Registered telemetry BCD digits (breaks slow-changing BCD chain off pix_clk critical path)
+    reg [3:0] f_thou_r, f_hund_r, f_tens_r, f_ones_r;
+    reg [7:0] lna_bcd_r, vga_bcd_r;
+    reg [3:0] rssi_bars_r;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            f_thou_r    <= 4'd5;
+            f_hund_r    <= 4'd6;
+            f_tens_r    <= 4'd5;
+            f_ones_r    <= 4'd8;
+            lna_bcd_r   <= 8'h24;
+            vga_bcd_r   <= 8'h20;
+            rssi_bars_r <= 4'd0;
+        end else begin
+            f_thou_r    <= f_thou;
+            f_hund_r    <= f_hund;
+            f_tens_r    <= f_tens;
+            f_ones_r    <= f_ones;
+            lna_bcd_r   <= lna_bcd;
+            vga_bcd_r   <= vga_bcd;
+            rssi_bars_r <= rssi_bars;
+        end
+    end
+
     // -------------------------------------------------------------------------
     // Dynamic 50-Character Banner Multiplexer:
     //  0..11 : [R1 5658MHz]
@@ -123,24 +148,24 @@ module osd_overlay (
             6'd1:  ch_ascii = band_ascii;
             6'd2:  ch_ascii = 8'h31 + {5'd0, ch_sel}; // '1'..'8'
             6'd3:  ch_ascii = " ";
-            6'd4:  ch_ascii = 8'h30 + {4'd0, f_thou};
-            6'd5:  ch_ascii = 8'h30 + {4'd0, f_hund};
-            6'd6:  ch_ascii = 8'h30 + {4'd0, f_tens};
-            6'd7:  ch_ascii = 8'h30 + {4'd0, f_ones};
+            6'd4:  ch_ascii = 8'h30 + {4'd0, f_thou_r};
+            6'd5:  ch_ascii = 8'h30 + {4'd0, f_hund_r};
+            6'd6:  ch_ascii = 8'h30 + {4'd0, f_tens_r};
+            6'd7:  ch_ascii = 8'h30 + {4'd0, f_ones_r};
             6'd8:  ch_ascii = "M";
             6'd9:  ch_ascii = "H";
             6'd10: ch_ascii = "Z";
             6'd11: ch_ascii = "]";
             6'd12: ch_ascii = " ";
             6'd13: ch_ascii = "[";
-            6'd14: ch_ascii = (rssi_bars >= 4'd1) ? "#" : ".";
-            6'd15: ch_ascii = (rssi_bars >= 4'd2) ? "#" : ".";
-            6'd16: ch_ascii = (rssi_bars >= 4'd3) ? "#" : ".";
-            6'd17: ch_ascii = (rssi_bars >= 4'd4) ? "#" : ".";
-            6'd18: ch_ascii = (rssi_bars >= 4'd5) ? "#" : ".";
-            6'd19: ch_ascii = (rssi_bars >= 4'd6) ? "#" : ".";
-            6'd20: ch_ascii = (rssi_bars >= 4'd7) ? "#" : ".";
-            6'd21: ch_ascii = (rssi_bars >= 4'd8) ? "#" : ".";
+            6'd14: ch_ascii = (rssi_bars_r >= 4'd1) ? "#" : ".";
+            6'd15: ch_ascii = (rssi_bars_r >= 4'd2) ? "#" : ".";
+            6'd16: ch_ascii = (rssi_bars_r >= 4'd3) ? "#" : ".";
+            6'd17: ch_ascii = (rssi_bars_r >= 4'd4) ? "#" : ".";
+            6'd18: ch_ascii = (rssi_bars_r >= 4'd5) ? "#" : ".";
+            6'd19: ch_ascii = (rssi_bars_r >= 4'd6) ? "#" : ".";
+            6'd20: ch_ascii = (rssi_bars_r >= 4'd7) ? "#" : ".";
+            6'd21: ch_ascii = (rssi_bars_r >= 4'd8) ? "#" : ".";
             6'd22: ch_ascii = "]";
             6'd23: ch_ascii = " ";
             6'd24: ch_ascii = "[";
@@ -148,8 +173,8 @@ module osd_overlay (
             6'd26: ch_ascii = "N";
             6'd27: ch_ascii = "A";
             6'd28: ch_ascii = ":";
-            6'd29: ch_ascii = 8'h30 + {4'd0, lna_bcd[7:4]};
-            6'd30: ch_ascii = 8'h30 + {4'd0, lna_bcd[3:0]};
+            6'd29: ch_ascii = 8'h30 + {4'd0, lna_bcd_r[7:4]};
+            6'd30: ch_ascii = 8'h30 + {4'd0, lna_bcd_r[3:0]};
             6'd31: ch_ascii = "D";
             6'd32: ch_ascii = "B";
             6'd33: ch_ascii = " ";
@@ -157,8 +182,8 @@ module osd_overlay (
             6'd35: ch_ascii = "G";
             6'd36: ch_ascii = "A";
             6'd37: ch_ascii = ":";
-            6'd38: ch_ascii = 8'h30 + {4'd0, vga_bcd[7:4]};
-            6'd39: ch_ascii = 8'h30 + {4'd0, vga_bcd[3:0]};
+            6'd38: ch_ascii = 8'h30 + {4'd0, vga_bcd_r[7:4]};
+            6'd39: ch_ascii = 8'h30 + {4'd0, vga_bcd_r[3:0]};
             6'd40: ch_ascii = "D";
             6'd41: ch_ascii = "B";
             6'd42: ch_ascii = "]";

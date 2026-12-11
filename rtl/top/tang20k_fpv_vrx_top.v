@@ -1,0 +1,506 @@
+// =============================================================================
+// tang20k_fpv_vrx_top — Top-Level 5.8 GHz Analog FPV Video Receiver
+// Target Board: Sipeed Tang Primer 20K SOM + Dock (Gowin GW2A-LV18PG256C8/I7)
+//
+// End-to-End Hardware Pipeline (< 0.25 ms glass-to-glass latency):
+//   1. Bare-Metal USB 2.0 HS ULPI Host (USB3317 @ 60 MHz) controlling HackRF One
+//      in 20 MSPS SDR RX mode with -2.5 MHz (-Fs/8) zero-IF LO offset.
+//   2. Dual-Clock 1024x16 BSRAM Elastic IQ FIFO smoothing 512-byte bulk bursts
+//      into a steady 20.0 MSPS IQ stream (~6-13 us elastic buffering).
+//   3. Dual-Loop Hardware AGC:
+//        - Stage A (fpga_rf_agc): fast-attack / slow-decay Friis-priority RF AGC
+//          updating HackRF LNA & VGA gains live over USB EP0 without stalling RX.
+//        - Stage B (video_sync_agc): baseband sync-tip & back-porch DC clamp +
+//          40 IRE hardware multiplier normalization.
+//   4. Wideband FM Composite Video DSP Demodulator (Zero-IF DC HPF -> -Fs/8
+//      complex rotator -> 15-tap RF LPF & 2:1 decimator -> 12-stage CORDIC
+//      atan2 -> 9-tap baseband LPF -> 1st-order de-emphasis IIR).
+//   5. Noise-Hardened Flywheel Sync Separator (NTSC/PAL auto-detect) + 4-Line
+//      Dual-Port BSRAM Ring Buffer Line-Doubler (< 3 scanlines latency).
+//   6. Zero-Blue-Screen Free-Running 720x480p60 / 720x576p50 HDMI TX + Live
+//      8x8 Bitmap Hardware OSD Overlay via Gowin rPLL + CLKDIV + OSER10 + TLVDS.
+// =============================================================================
+`timescale 1ns / 1ps
+
+module tang20k_fpv_vrx_top #(
+    parameter integer PHY_RST_CYCLES      = 120,
+    parameter integer RESET_HOLD_CYCLES   = 600_000,
+    parameter integer CHIRP_K_MIN_CYCLES  = 60_000,
+    parameter integer CHIRP_SYM_CYCLES    = 3_000,
+    parameter integer SOF_PERIOD_CYCLES   = 7_500,
+    parameter integer BTN_DEBOUNCE_CYCLES = 1_200_000 // 20 ms @ 60 MHz
+) (
+    input  wire       clk_27m,       // H11: 27.0 MHz crystal clock
+    input  wire       rst_n,         // T10: Active-low reset (Dock S0)
+    input  wire [3:0] btn_n,         // S1..S4: T3 (CH+), T2 (CH-), D7 (BAND+), C7 (AMP)
+    output wire [5:0] led_n,         // Active-low Dock LEDs: L16, L14, N14, N16, A13, C13
+
+    // Microchip USB3317 ULPI PHY (60 MHz)
+    input  wire       ulpi_clk,      // T15
+    input  wire       ulpi_dir,      // K12
+    input  wire       ulpi_nxt,      // K13
+    output wire       ulpi_stp,      // K11
+    output wire       ulpi_rst,      // F10 (active-low RESETB)
+    inout  wire [7:0] ulpi_data,     // G11, H12, J12, H13, T14, R13, P13, R12
+
+    // HDMI Type-A Differential TMDS TX
+    output wire       tmds_clk_p,    // G16
+    output wire       tmds_clk_n,    // H15
+    output wire [2:0] tmds_d_p,      // H14, J15, K14
+    output wire [2:0] tmds_d_n       // H16, K16, K15
+);
+
+    // =========================================================================
+    // 1. HDMI Clock Generation: 27.0 MHz -> rPLL (135.0 MHz) -> CLKDIV (27.0 MHz)
+    // =========================================================================
+    wire tmds_ser_clk;
+    wire pll_lock;
+    wire pix_clk;
+
+    rPLL #(
+        .FCLKIN           ("27.0"),
+        .DYN_IDIV_SEL     ("false"),
+        .IDIV_SEL         (0),         // PFD = 27.0 MHz
+        .DYN_FBDIV_SEL    ("false"),
+        .FBDIV_SEL        (4),         // CLKOUT = 135.0 MHz (5x DDR TMDS bit clock)
+        .DYN_ODIV_SEL     ("false"),
+        .ODIV_SEL         (4),         // VCO = 540.0 MHz (GW2A-18C range 500-1250 MHz)
+        .PSDA_SEL         ("0000"),
+        .DYN_DA_EN        ("false"),
+        .DUTYDA_SEL       ("1000"),
+        .CLKOUT_FT_DIR    (1'b1),
+        .CLKOUTP_FT_DIR   (1'b1),
+        .CLKOUT_DLY_STEP  (0),
+        .CLKOUTP_DLY_STEP (0),
+        .CLKFB_SEL        ("internal"),
+        .CLKOUT_BYPASS    ("false"),
+        .CLKOUTP_BYPASS   ("false"),
+        .CLKOUTD_BYPASS   ("false"),
+        .DYN_SDIV_SEL     (2),
+        .CLKOUTD_SRC      ("CLKOUT"),
+        .CLKOUTD3_SRC     ("CLKOUT"),
+        .DEVICE           ("GW2A-18C")
+    ) u_tmds_pll (
+        .CLKOUT  (tmds_ser_clk),
+        .LOCK    (pll_lock),
+        .CLKOUTP (),
+        .CLKOUTD (),
+        .CLKOUTD3(),
+        .RESET   (~rst_n),
+        .RESET_P (1'b0),
+        .CLKIN   (clk_27m),
+        .CLKFB   (1'b0),
+        .FBDSEL  (6'd0),
+        .IDSEL   (6'd0),
+        .ODSEL   (6'd0),
+        .PSDA    (4'd0),
+        .DUTYDA  (4'd0),
+        .FDLY    (4'd0)
+    );
+
+    CLKDIV #(
+        .DIV_MODE("5"),
+        .GSREN   ("false")
+    ) u_pix_clkdiv (
+        .HCLKIN (tmds_ser_clk),
+        .RESETN (rst_n & pll_lock),
+        .CALIB  (1'b0),
+        .CLKOUT (pix_clk)
+    );
+
+    // Synchronized domain resets (active-high internal sync FFs drive Gowin DFFCE.CLEAR directly without LUT1 invert)
+    reg [1:0] hdmi_rst_sync_p;
+    wire      hdmi_rst_n = ~hdmi_rst_sync_p[1];
+    always @(posedge pix_clk or negedge rst_n) begin
+        if (!rst_n)
+            hdmi_rst_sync_p <= 2'b11;
+        else
+            hdmi_rst_sync_p <= {hdmi_rst_sync_p[0], ~pll_lock};
+    end
+
+    reg [1:0] ulpi_rst_sync_p;
+    wire      ulpi_rst_n = ~ulpi_rst_sync_p[1];
+    always @(posedge ulpi_clk or negedge rst_n) begin
+        if (!rst_n)
+            ulpi_rst_sync_p <= 2'b11;
+        else
+            ulpi_rst_sync_p <= {ulpi_rst_sync_p[0], 1'b0};
+    end
+
+    // =========================================================================
+    // 2. User Button Debouncers (S1: CH+, S2: CH-, S3: BAND+, S4: AMP Toggle)
+    // =========================================================================
+    reg [3:0]  btn_s1, btn_s2;
+    reg [3:0]  btn_clean, btn_clean_d;
+    reg [20:0] btn_cnt [0:3];
+    integer bi;
+
+    always @(posedge ulpi_clk or negedge ulpi_rst_n) begin
+        if (!ulpi_rst_n) begin
+            btn_s1      <= 4'hF;
+            btn_s2      <= 4'hF;
+            btn_clean   <= 4'hF;
+            btn_clean_d <= 4'hF;
+            for (bi = 0; bi < 4; bi = bi + 1)
+                btn_cnt[bi] <= 21'd0;
+        end else begin
+            btn_s1      <= btn_n;
+            btn_s2      <= btn_s1;
+            btn_clean_d <= btn_clean;
+            for (bi = 0; bi < 4; bi = bi + 1) begin
+                if (btn_s2[bi] == btn_clean[bi]) begin
+                    btn_cnt[bi] <= 21'd0;
+                end else if (btn_cnt[bi] >= (BTN_DEBOUNCE_CYCLES - 1)) begin
+                    btn_clean[bi] <= btn_s2[bi];
+                    btn_cnt[bi]   <= 21'd0;
+                end else begin
+                    btn_cnt[bi] <= btn_cnt[bi] + 21'd1;
+                end
+            end
+        end
+    end
+
+    // Falling-edge press strobes (buttons are active-low)
+    wire [3:0] btn_press = btn_clean_d & ~btn_clean;
+
+    reg [2:0] band_sel;
+    reg [2:0] ch_sel;
+    reg       amp_enable;
+    reg       tune_req_r;
+    reg       amp_req_r;
+    wire      tune_ack;
+    wire      amp_ack;
+
+    always @(posedge ulpi_clk or negedge ulpi_rst_n) begin
+        if (!ulpi_rst_n) begin
+            band_sel   <= 3'd0; // Raceband R1 (5658 MHz) default
+            ch_sel     <= 3'd0;
+            amp_enable <= 1'b0; // RF 14 dB amp OFF by default
+            tune_req_r <= 1'b0;
+            amp_req_r  <= 1'b0;
+        end else begin
+            if (tune_ack) tune_req_r <= 1'b0;
+            if (amp_ack)  amp_req_r  <= 1'b0;
+
+            if (btn_press[0]) begin
+                // S1: Channel Up
+                ch_sel     <= ch_sel + 3'd1;
+                tune_req_r <= 1'b1;
+            end else if (btn_press[1]) begin
+                // S2: Channel Down
+                ch_sel     <= ch_sel - 3'd1;
+                tune_req_r <= 1'b1;
+            end else if (btn_press[2]) begin
+                // S3: Band Step (0..5: R, F, A, B, E, L)
+                band_sel   <= (band_sel >= 3'd5) ? 3'd0 : (band_sel + 3'd1);
+                tune_req_r <= 1'b1;
+            end
+
+            if (btn_press[3]) begin
+                // S4: RF 14 dB Amp Toggle
+                amp_enable <= ~amp_enable;
+                amp_req_r  <= 1'b1;
+            end
+        end
+    end
+
+    wire [12:0] ch_freq_mhz;
+    wire [7:0]  band_ascii;
+
+    fpv_channel_lut u_ch_lut (
+        .band_sel    (band_sel),
+        .ch_sel      (ch_sel),
+        .ch_freq_mhz (ch_freq_mhz),
+        .lo_freq_mhz (),
+        .lo_freq_hz  (),
+        .band_ascii  (band_ascii)
+    );
+
+    // =========================================================================
+    // 3. Bare-Metal USB 2.0 HS ULPI Host & HackRF One Controller (60 MHz)
+    // =========================================================================
+    wire [7:0] ulpi_data_o;
+    wire       ulpi_data_oe;
+    wire [7:0] ulpi_data_i = ulpi_data;
+    assign     ulpi_data   = ulpi_data_oe ? ulpi_data_o : 8'hzz;
+
+    wire signed [7:0] usb_iq_i;
+    wire signed [7:0] usb_iq_q;
+    wire              usb_iq_valid;
+
+    wire [5:0] agc_lna_db;
+    wire [5:0] agc_vga_db;
+    wire       agc_req;
+    wire       agc_ack;
+
+    wire       hs_connected;
+    wire       hackrf_ready;
+    wire       streaming_active;
+
+    usb_ulpi_host_hackrf #(
+        .PHY_RST_CYCLES     (PHY_RST_CYCLES),
+        .RESET_HOLD_CYCLES  (RESET_HOLD_CYCLES),
+        .CHIRP_K_MIN_CYCLES (CHIRP_K_MIN_CYCLES),
+        .CHIRP_SYM_CYCLES   (CHIRP_SYM_CYCLES),
+        .SOF_PERIOD_CYCLES  (SOF_PERIOD_CYCLES)
+    ) u_usb_host (
+        .ulpi_clk         (ulpi_clk),
+        .rst_n            (ulpi_rst_n),
+        .ulpi_rst         (ulpi_rst),
+        .ulpi_dir         (ulpi_dir),
+        .ulpi_nxt         (ulpi_nxt),
+        .ulpi_stp         (ulpi_stp),
+        .ulpi_data_i      (ulpi_data_i),
+        .ulpi_data_o      (ulpi_data_o),
+        .ulpi_data_oe     (ulpi_data_oe),
+        .ch_freq_mhz      (ch_freq_mhz),
+        .tune_req         (tune_req_r),
+        .tune_ack         (tune_ack),
+        .amp_enable       (amp_enable),
+        .amp_req          (amp_req_r),
+        .amp_ack          (amp_ack),
+        .agc_lna_db       (agc_lna_db),
+        .agc_vga_db       (agc_vga_db),
+        .agc_req          (agc_req),
+        .agc_ack          (agc_ack),
+        .iq_i             (usb_iq_i),
+        .iq_q             (usb_iq_q),
+        .iq_valid         (usb_iq_valid),
+        .hs_connected     (hs_connected),
+        .hackrf_ready     (hackrf_ready),
+        .streaming_active (streaming_active),
+        .rx_pkt_count     (),
+        .sof_count        ()
+    );
+
+    // =========================================================================
+    // 4. Elastic BSRAM IQ FIFO (1024x16) & 20 MSPS Pacing Controller
+    // =========================================================================
+    wire [15:0] fifo_rd_data;
+    wire        fifo_rd_valid;
+    wire        fifo_rd_empty;
+    wire [10:0] fifo_rd_level;
+    reg  [1:0]  pace_cnt;
+    wire        pace_rd_en = !fifo_rd_empty &&
+                             ((fifo_rd_level > 11'd640) ? (pace_cnt >= 2'd1) : (pace_cnt >= 2'd2));
+
+    always @(posedge ulpi_clk or negedge ulpi_rst_n) begin
+        if (!ulpi_rst_n) begin
+            pace_cnt <= 2'd0;
+        end else if (pace_rd_en) begin
+            pace_cnt <= 2'd0;
+        end else if (pace_cnt < 2'd2) begin
+            pace_cnt <= pace_cnt + 2'd1;
+        end
+    end
+
+    async_iq_fifo #(
+        .ADDR_BITS(10),
+        .DATA_BITS(16)
+    ) u_iq_fifo (
+        .wr_clk   (ulpi_clk),
+        .wr_rst_n (ulpi_rst_n),
+        .wr_en    (usb_iq_valid),
+        .wr_data  ({usb_iq_i, usb_iq_q}),
+        .wr_full  (),
+        .rd_clk   (ulpi_clk),
+        .rd_rst_n (ulpi_rst_n),
+        .rd_en    (pace_rd_en),
+        .rd_data  (fifo_rd_data),
+        .rd_valid (fifo_rd_valid),
+        .rd_empty (fifo_rd_empty),
+        .rd_level (fifo_rd_level)
+    );
+
+    // 1-cycle BSRAM output pipeline register (isolates BSRAM DOB clk-to-q from AGC & DSP datapaths)
+    reg signed [7:0] dsp_iq_i;
+    reg signed [7:0] dsp_iq_q;
+    reg              dsp_iq_valid;
+
+    always @(posedge ulpi_clk or negedge ulpi_rst_n) begin
+        if (!ulpi_rst_n) begin
+            dsp_iq_i     <= 8'sd0;
+            dsp_iq_q     <= 8'sd0;
+            dsp_iq_valid <= 1'b0;
+        end else begin
+            dsp_iq_valid <= fifo_rd_valid;
+            if (fifo_rd_valid) begin
+                dsp_iq_i <= $signed(fifo_rd_data[15:8]);
+                dsp_iq_q <= $signed(fifo_rd_data[7:0]);
+            end
+        end
+    end
+
+    // =========================================================================
+    // 5. Stage A Coarse RF/IF Hardware AGC (60 MHz / 20 MSPS)
+    // =========================================================================
+    wire [7:0] rssi_mag_avg;
+    wire       rf_overload;
+
+    fpga_rf_agc u_rf_agc (
+        .clk             (ulpi_clk),
+        .rst_n           (ulpi_rst_n),
+        .iq_valid        (dsp_iq_valid),
+        .iq_i            (dsp_iq_i),
+        .iq_q            (dsp_iq_q),
+        .gain_commit_ack (agc_ack),
+        .gain_update_req (agc_req),
+        .lna_gain_db     (agc_lna_db),
+        .vga_gain_db     (agc_vga_db),
+        .rssi_mag_avg    (rssi_mag_avg),
+        .last_clip_count (),
+        .overload_flag   (rf_overload)
+    );
+
+    // =========================================================================
+    // 6. Wideband FM Composite Video DSP Demodulator (20 MSPS -> 10 MSPS)
+    // =========================================================================
+    wire               demod_valid;
+    wire signed [15:0] demod_video;
+
+    fm_video_demod u_fm_demod (
+        .clk           (ulpi_clk),
+        .rst_n         (ulpi_rst_n),
+        .in_valid      (dsp_iq_valid),
+        .iq_i          (dsp_iq_i),
+        .iq_q          (dsp_iq_q),
+        .dc_out_valid  (),
+        .dc_out_i      (),
+        .dc_out_q      (),
+        .out_valid     (demod_valid),
+        .video_out     (demod_video),
+        .overflow_flag ()
+    );
+
+    // =========================================================================
+    // 7. Stage B Fine Baseband Composite Video AGC & Flywheel Sync Separator
+    // =========================================================================
+    wire               v_agc_valid;
+    wire [7:0]         v_agc_luma;
+    wire signed [15:0] v_agc_comp_norm;
+
+    video_sync_agc u_video_agc (
+        .clk           (ulpi_clk),
+        .rst_n         (ulpi_rst_n),
+        .in_valid      (demod_valid),
+        .video_in      (demod_video),
+        .out_valid     (v_agc_valid),
+        .luma_out      (v_agc_luma),
+        .comp_norm_out (v_agc_comp_norm),
+        .v_sync_est    (),
+        .v_blank_est   (),
+        .gain_q8_out   ()
+    );
+
+    wire sync_hsync_pulse;
+    wire sync_vsync_pulse;
+    wire sync_locked;
+    wire is_pal;
+
+    sync_separator u_sync_sep (
+        .clk          (ulpi_clk),
+        .rst_n        (ulpi_rst_n),
+        .in_valid     (v_agc_valid),
+        .comp_in      (v_agc_comp_norm),
+        .hsync_pulse  (sync_hsync_pulse),
+        .hsync_active (),
+        .vsync_pulse  (sync_vsync_pulse),
+        .vsync_active (),
+        .sync_locked  (sync_locked),
+        .is_pal       (is_pal),
+        .line_num     ()
+    );
+
+    // =========================================================================
+    // 8. 4-Line Dual-Port BSRAM Ring Buffer Line-Doubler (60 MHz -> 27 MHz)
+    // =========================================================================
+    wire       ld_hsync_start;
+    wire [9:0] ld_rd_x;
+    wire [7:0] ld_rd_luma;
+
+    bsram_linedoubler u_linedoubler (
+        .wr_clk         (ulpi_clk),
+        .wr_rst_n       (ulpi_rst_n),
+        .wr_valid       (v_agc_valid),
+        .wr_hsync       (sync_hsync_pulse),
+        .wr_vsync       (sync_vsync_pulse),
+        .wr_luma        (v_agc_luma),
+        .rd_clk         (pix_clk),
+        .rd_rst_n       (hdmi_rst_n),
+        .rd_hsync_start (ld_hsync_start),
+        .rd_x           (ld_rd_x),
+        .rd_luma        (ld_rd_luma),
+        .dbg_wr_slot    (),
+        .dbg_rd_slot    ()
+    );
+
+    // =========================================================================
+    // 9. Telemetry CDC (ulpi_clk -> pix_clk) & Zero-Blue-Screen HDMI TX + OSD
+    // =========================================================================
+    reg [7:0]  osd_band_s1, osd_band_s2;
+    reg [2:0]  osd_ch_s1,   osd_ch_s2;
+    reg [12:0] osd_freq_s1, osd_freq_s2;
+    reg [7:0]  osd_rssi_s1, osd_rssi_s2;
+    reg [5:0]  osd_lna_s1,  osd_lna_s2;
+    reg [5:0]  osd_vga_s1,  osd_vga_s2;
+    reg [1:0]  osd_lock_s,  osd_pal_s;
+
+    always @(posedge pix_clk or negedge hdmi_rst_n) begin
+        if (!hdmi_rst_n) begin
+            osd_band_s1 <= "R";       osd_band_s2 <= "R";
+            osd_ch_s1   <= 3'd0;      osd_ch_s2   <= 3'd0;
+            osd_freq_s1 <= 13'd5658;  osd_freq_s2 <= 13'd5658;
+            osd_rssi_s1 <= 8'd0;      osd_rssi_s2 <= 8'd0;
+            osd_lna_s1  <= 6'd24;     osd_lna_s2  <= 6'd24;
+            osd_vga_s1  <= 6'd20;     osd_vga_s2  <= 6'd20;
+            osd_lock_s  <= 2'b00;
+            osd_pal_s   <= 2'b00;
+        end else begin
+            osd_band_s1 <= band_ascii;   osd_band_s2 <= osd_band_s1;
+            osd_ch_s1   <= ch_sel;       osd_ch_s2   <= osd_ch_s1;
+            osd_freq_s1 <= ch_freq_mhz;  osd_freq_s2 <= osd_freq_s1;
+            osd_rssi_s1 <= rssi_mag_avg; osd_rssi_s2 <= osd_rssi_s1;
+            osd_lna_s1  <= agc_lna_db;   osd_lna_s2  <= osd_lna_s1;
+            osd_vga_s1  <= agc_vga_db;   osd_vga_s2  <= osd_vga_s1;
+            osd_lock_s  <= {osd_lock_s[0], sync_locked};
+            osd_pal_s   <= {osd_pal_s[0],  is_pal};
+        end
+    end
+
+    hdmi_tx_top u_hdmi_tx (
+        .pix_clk        (pix_clk),
+        .ser_clk        (tmds_ser_clk),
+        .rst_n          (hdmi_rst_n),
+        .is_pal         (osd_pal_s[1]),
+        .osd_en         (1'b1),
+        .rd_hsync_start (ld_hsync_start),
+        .rd_x           (ld_rd_x),
+        .rd_y           (),
+        .video_de       (),
+        .video_hsync    (),
+        .video_vsync    (),
+        .video_luma     (ld_rd_luma),
+        .band_ascii     (osd_band_s2),
+        .ch_sel         (osd_ch_s2),
+        .ch_freq_mhz    (osd_freq_s2),
+        .rssi_mag       (osd_rssi_s2),
+        .lna_db         (osd_lna_s2),
+        .vga_db         (osd_vga_s2),
+        .sync_locked    (osd_lock_s[1]),
+        .tmds_clk_p     (tmds_clk_p),
+        .tmds_clk_n     (tmds_clk_n),
+        .tmds_d_p       (tmds_d_p),
+        .tmds_d_n       (tmds_d_n)
+    );
+
+    // =========================================================================
+    // 10. 6 Onboard Status LEDs (Active-Low on Tang Primer 20K Dock)
+    // =========================================================================
+    assign led_n[0] = ~pll_lock;         // LED0: HDMI PLL Locked
+    assign led_n[1] = ~hs_connected;     // LED1: USB 2.0 HS Chirp Connected
+    assign led_n[2] = ~hackrf_ready;     // LED2: HackRF Enumerated & RX Active
+    assign led_n[3] = ~streaming_active; // LED3: EP1 IN Bulk IQ Streaming
+    assign led_n[4] = ~sync_locked;      // LED4: Flywheel Video Sync Locked
+    assign led_n[5] = ~amp_enable;       // LED5: HackRF 14 dB RF Amp Enabled
+
+endmodule

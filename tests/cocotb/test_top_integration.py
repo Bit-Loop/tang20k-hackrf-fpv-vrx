@@ -100,7 +100,7 @@ class _DataProxy:
 @cocotb.test()
 async def cocotb_top_boot_buttons_and_tmds(dut):
     """Full top-level Tang Primer 20K Dock bring-up, button channel/band/amp control, LEDs & TMDS."""
-    cocotb.start_soon(Clock(dut.clk_27m, 37.037, unit="ns").start())
+    cocotb.start_soon(Clock(dut.clk_27m, 37.038, unit="ns").start())
     cocotb.start_soon(Clock(dut.ulpi_clk, 16.666, unit="ns").start())
 
     adapter = BidirectionalULPIAdapter(dut)

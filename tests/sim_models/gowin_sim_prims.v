@@ -14,6 +14,15 @@ module ELVDS_OBUF (
     assign OB = ~I;
 endmodule
 
+module TLVDS_OBUF (
+    input  wire I,
+    output wire O,
+    output wire OB
+);
+    assign O  = I;
+    assign OB = ~I;
+endmodule
+
 module OSER10 #(
     parameter GSREN = "false",
     parameter LSREN = "true"

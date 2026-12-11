@@ -198,9 +198,9 @@ module hdmi_tx_top (
         .FCLK(ser_clk), .PCLK(pix_clk), .RESET(ser_rst)
     );
 
-    ELVDS_OBUF u_elvds_clk (.I(tmds_ser_clk_o),  .O(tmds_clk_p),  .OB(tmds_clk_n));
-    ELVDS_OBUF u_elvds_d0  (.I(tmds_ser_d_o[0]), .O(tmds_d_p[0]), .OB(tmds_d_n[0]));
-    ELVDS_OBUF u_elvds_d1  (.I(tmds_ser_d_o[1]), .O(tmds_d_p[1]), .OB(tmds_d_n[1]));
-    ELVDS_OBUF u_elvds_d2  (.I(tmds_ser_d_o[2]), .O(tmds_d_p[2]), .OB(tmds_d_n[2]));
+    TLVDS_OBUF u_tlvds_clk (.I(tmds_ser_clk_o),  .O(tmds_clk_p),  .OB(tmds_clk_n));
+    TLVDS_OBUF u_tlvds_d0  (.I(tmds_ser_d_o[0]), .O(tmds_d_p[0]), .OB(tmds_d_n[0]));
+    TLVDS_OBUF u_tlvds_d1  (.I(tmds_ser_d_o[1]), .O(tmds_d_p[1]), .OB(tmds_d_n[1]));
+    TLVDS_OBUF u_tlvds_d2  (.I(tmds_ser_d_o[2]), .O(tmds_d_p[2]), .OB(tmds_d_n[2]));
 
 endmodule
