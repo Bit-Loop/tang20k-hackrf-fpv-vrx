@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+sim_build/
+build/
+impl/
+*.vcd
+*.fst
+*.lxt2
+*.vvp
+*.log
+results.xml
+!artifacts/decoded_frame.png

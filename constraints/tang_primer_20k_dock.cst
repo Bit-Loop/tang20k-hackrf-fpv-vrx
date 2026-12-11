@@ -1,0 +1,82 @@
+// =============================================================================
+// Tang Primer 20K Dock (GW2A-LV18PG256C8/I7) Physical Pin Constraints
+// Cross-checked against Sipeed official repository:
+//   - https://github.com/sipeed/TangPrimer-20K-example
+//     * HDMI/src/dk_video.cst
+//     * USB/usb_serial/src/usb_example.cst
+//     * Litex/sipeed_tang_primer_20k/src/sipeed_tang_primer_20k.cst
+//     * Cam2HDMI/OV5640_HDMI720P_DDR3/src/OV5640_HDMI720P.cst
+// Note: T10 (SI/D2), A13 (READY), C13 (DONE) are dual-purpose configuration
+// pins; pack with --sspi_as_gpio --mspi_as_gpio --ready_as_gpio --done_as_gpio.
+// =============================================================================
+
+// --- 27 MHz Crystal Clock (Bank 0/1, IOT27A GCLKT_0) ---
+IO_LOC  "clk_27m" H11;
+IO_PORT "clk_27m" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+
+// --- Active-Low Reset (Dock Button S0, IOR35B) ---
+IO_LOC  "rst_n" T10;
+IO_PORT "rst_n" IO_TYPE=LVCMOS33 PULL_MODE=UP;
+
+// --- Dock User Buttons S1..S4 (Active-Low, Bank 2/6 1.5V DDR3 banks) ---
+// S1: Channel Up, S2: Channel Down, S3: Band Step, S4: RF Amp Toggle
+IO_LOC  "btn_n[0]" T3;
+IO_PORT "btn_n[0]" IO_TYPE=LVCMOS15 PULL_MODE=NONE;
+IO_LOC  "btn_n[1]" T2;
+IO_PORT "btn_n[1]" IO_TYPE=LVCMOS15 PULL_MODE=NONE;
+IO_LOC  "btn_n[2]" D7;
+IO_PORT "btn_n[2]" IO_TYPE=LVCMOS15 PULL_MODE=NONE;
+IO_LOC  "btn_n[3]" C7;
+IO_PORT "btn_n[3]" IO_TYPE=LVCMOS15 PULL_MODE=NONE;
+
+// --- 6 Onboard Status LEDs (Active-Low on Tang Primer 20K Dock) ---
+IO_LOC  "led_n[0]" L16;
+IO_PORT "led_n[0]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC  "led_n[1]" L14;
+IO_PORT "led_n[1]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC  "led_n[2]" N14;
+IO_PORT "led_n[2]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC  "led_n[3]" N16;
+IO_PORT "led_n[3]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC  "led_n[4]" A13;
+IO_PORT "led_n[4]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+IO_LOC  "led_n[5]" C13;
+IO_PORT "led_n[5]" IO_TYPE=LVCMOS33 PULL_MODE=UP DRIVE=8;
+
+// --- Onboard Microchip USB3317 ULPI PHY (60 MHz Synchronous ULPI) ---
+IO_LOC  "ulpi_clk" T15;
+IO_PORT "ulpi_clk" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC  "ulpi_dir" K12;
+IO_PORT "ulpi_dir" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC  "ulpi_nxt" K13;
+IO_PORT "ulpi_nxt" IO_TYPE=LVCMOS33 PULL_MODE=NONE;
+IO_LOC  "ulpi_stp" K11;
+IO_PORT "ulpi_stp" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "ulpi_rst" F10;
+IO_PORT "ulpi_rst" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "ulpi_data[0]" G11;
+IO_PORT "ulpi_data[0]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "ulpi_data[1]" H12;
+IO_PORT "ulpi_data[1]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "ulpi_data[2]" J12;
+IO_PORT "ulpi_data[2]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "ulpi_data[3]" H13;
+IO_PORT "ulpi_data[3]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "ulpi_data[4]" T14;
+IO_PORT "ulpi_data[4]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "ulpi_data[5]" R13;
+IO_PORT "ulpi_data[5]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "ulpi_data[6]" P13;
+IO_PORT "ulpi_data[6]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+IO_LOC  "ulpi_data[7]" R12;
+IO_PORT "ulpi_data[7]" IO_TYPE=LVCMOS33 PULL_MODE=NONE DRIVE=8;
+
+// --- Onboard HDMI Type-A TX Differential TMDS Lanes (ELVDS_OBUF) ---
+IO_LOC  "tmds_clk_p" G16,H15;
+IO_PORT "tmds_clk_p" PULL_MODE=NONE DRIVE=3.5;
+IO_LOC  "tmds_d_p[0]" H14,H16;
+IO_PORT "tmds_d_p[0]" PULL_MODE=NONE DRIVE=3.5;
+IO_LOC  "tmds_d_p[1]" J15,K16;
+IO_PORT "tmds_d_p[1]" PULL_MODE=NONE DRIVE=3.5;
+IO_LOC  "tmds_d_p[2]" K14,K15;
+IO_PORT "tmds_d_p[2]" PULL_MODE=NONE DRIVE=3.5;
