@@ -175,8 +175,14 @@ module tang20k_fpv_vrx_top #(
     reg [2:0] band_sel;
     reg [2:0] ch_sel;
     reg       amp_enable;
-    reg       tune_req_r;
-    reg       amp_req_r;
+    reg [2:0] committed_band, inflight_band;
+    reg [2:0] committed_ch,   inflight_ch;
+    reg       committed_amp,  inflight_amp;
+    reg       tune_busy;
+    reg       amp_busy;
+    wire      tune_req_r     = tune_busy;
+    wire      amp_req_r      = amp_busy;
+    wire      btn_press_tune = btn_press[0] | btn_press[1] | btn_press[2];
     wire      tune_ack;
     wire      amp_ack;
     wire      hs_connected;
@@ -185,33 +191,61 @@ module tang20k_fpv_vrx_top #(
 
     always @(posedge ulpi_clk or negedge ulpi_rst_n) begin
         if (!ulpi_rst_n) begin
-            band_sel   <= 3'd0; // Raceband R1 (5658 MHz) default
-            ch_sel     <= 3'd0;
-            amp_enable <= 1'b0; // RF 14 dB amp OFF by default
-            tune_req_r <= 1'b0;
-            amp_req_r  <= 1'b0;
+            band_sel       <= 3'd0; // Raceband R1 (5658 MHz) default
+            ch_sel         <= 3'd0;
+            amp_enable     <= 1'b0; // RF 14 dB amp OFF by default
+            committed_band <= 3'd0;
+            committed_ch   <= 3'd0;
+            committed_amp  <= 1'b0;
+            inflight_band  <= 3'd0;
+            inflight_ch    <= 3'd0;
+            inflight_amp   <= 1'b0;
+            tune_busy      <= 1'b0;
+            amp_busy       <= 1'b0;
         end else begin
-            if (tune_ack || !hackrf_ready) tune_req_r <= 1'b0;
-            if (amp_ack  || !hackrf_ready) amp_req_r  <= 1'b0;
-
+            // Always accept user button presses even while an earlier USB EP0 transfer is in flight
             if (btn_press[0]) begin
                 // S1: Channel Up
-                ch_sel     <= ch_sel + 3'd1;
-                if (hackrf_ready) tune_req_r <= 1'b1;
+                ch_sel <= ch_sel + 3'd1;
             end else if (btn_press[1]) begin
                 // S2: Channel Down
-                ch_sel     <= ch_sel - 3'd1;
-                if (hackrf_ready) tune_req_r <= 1'b1;
+                ch_sel <= ch_sel - 3'd1;
             end else if (btn_press[2]) begin
                 // S3: Band Step (0..5: R, F, A, B, E, L)
-                band_sel   <= (band_sel >= 3'd5) ? 3'd0 : (band_sel + 3'd1);
-                if (hackrf_ready) tune_req_r <= 1'b1;
+                band_sel <= (band_sel >= 3'd5) ? 3'd0 : (band_sel + 3'd1);
             end
 
             if (btn_press[3]) begin
                 // S4: RF 14 dB Amp Toggle
                 amp_enable <= ~amp_enable;
-                if (hackrf_ready) amp_req_r <= 1'b1;
+            end
+
+            // Committed-state tracker guarantees rapid back-to-back presses never desync HackRF from OSD/LEDs
+            if (!hackrf_ready) begin
+                tune_busy      <= 1'b0;
+                amp_busy       <= 1'b0;
+                committed_band <= band_sel;
+                committed_ch   <= ch_sel;
+                committed_amp  <= amp_enable;
+            end else begin
+                if (tune_ack) begin
+                    tune_busy      <= 1'b0;
+                    committed_band <= inflight_band;
+                    committed_ch   <= inflight_ch;
+                end else if (!tune_busy && !btn_press_tune &&
+                             ((band_sel != committed_band) || (ch_sel != committed_ch))) begin
+                    tune_busy     <= 1'b1;
+                    inflight_band <= band_sel;
+                    inflight_ch   <= ch_sel;
+                end
+
+                if (amp_ack) begin
+                    amp_busy      <= 1'b0;
+                    committed_amp <= inflight_amp;
+                end else if (!amp_busy && !btn_press[3] && (amp_enable != committed_amp)) begin
+                    amp_busy     <= 1'b1;
+                    inflight_amp <= amp_enable;
+                end
             end
         end
     end
