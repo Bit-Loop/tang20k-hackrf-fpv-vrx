@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from cocotb_tools.runner import get_runner
 
@@ -13,16 +14,30 @@ ARTIFACTS_DIR = REPO_ROOT / "artifacts"
 
 
 def ensure_oss_cad_in_path() -> None:
-    """Prepend oss-cad-suite/bin to PATH if present on the machine."""
+    """Locate OSS CAD Suite tools cleanly without letting oss-cad-suite's Python 3.11 shadow the active venv."""
+    py_bin = str(Path(sys.executable).parent)
     candidates = [
         Path.home() / "oss-cad-suite" / "bin",
         Path("/opt/oss-cad-suite/bin"),
     ]
-    cur_path = os.environ.get("PATH", "")
-    for cand in candidates:
-        if cand.is_dir() and str(cand) not in cur_path.split(os.pathsep):
-            os.environ["PATH"] = f"{cand}{os.pathsep}{cur_path}"
-            cur_path = os.environ["PATH"]
+    raw_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    # Strip oss-cad-suite/py3bin (bundled Python 3.11 tabbypy3) which breaks Verilator's verilator_includer
+    cleaned = [p for p in raw_entries if not p.rstrip("/").endswith("oss-cad-suite/py3bin")]
+
+    # Ensure OSS CAD Suite tool bin is present (after active Python bin so python3 stays Python 3.12!)
+    oss_bins = [str(c) for c in candidates if c.is_dir()]
+    ordered: list[str] = []
+    for entry in [py_bin, *oss_bins, *cleaned]:
+        if entry and entry not in ordered:
+            ordered.append(entry)
+    os.environ["PATH"] = os.pathsep.join(ordered)
+    os.environ.pop("PYTHONHOME", None)
+    if "oss-cad-suite" in os.environ.get("VIRTUAL_ENV", ""):
+        venv_root = Path(sys.executable).parents[1]
+        if (venv_root / "pyvenv.cfg").exists():
+            os.environ["VIRTUAL_ENV"] = str(venv_root)
+        else:
+            os.environ.pop("VIRTUAL_ENV", None)
 
 
 def run_cocotb_test(

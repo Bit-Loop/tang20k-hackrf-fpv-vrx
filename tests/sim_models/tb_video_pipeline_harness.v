@@ -150,7 +150,7 @@ module tb_video_pipeline_harness (
         end
     end
 
-    // 5. Free-Running Zero-Blue-Screen HDMI TX + Hardware OSD + OSER10/ELVDS_OBUF
+    // 5. Free-Running Zero-Blue-Screen HDMI TX + Hardware OSD + OSER10/TLVDS_OBUF
     hdmi_tx_top u_hdmi (
         .pix_clk        (pix_clk),
         .ser_clk        (ser_clk),
