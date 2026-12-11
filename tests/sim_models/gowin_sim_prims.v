@@ -34,7 +34,7 @@ module OSER10 #(
     input  wire RESET
 );
     // Gowin OSER10 serializes 10 bits per PCLK at DDR FCLK (5x PCLK), LSB first.
-    // D0..D9 are latched on PCLK rising edge and shifted out on FCLK rising/falling edges.
+    // Single dual-edge always block with NBA avoids both MULTIDRIVEN and delta races.
     reg [9:0] p_latch;
     reg [9:0] shift_reg;
     reg       pclk_d;
@@ -56,17 +56,16 @@ module OSER10 #(
         end
     end
 
-    // Emit even bits (D0, D2, D4, D6, D8) on posedge FCLK
-    always @(posedge FCLK or posedge RESET) begin
+    always @(posedge FCLK or negedge FCLK or posedge RESET) begin
         if (RESET) begin
             Q         <= 1'b0;
             shift_reg <= 10'd0;
             bit_pair  <= 3'd0;
             pclk_d    <= 1'b0;
-        end else begin
+        end else if (FCLK) begin
+            // Rising edge of FCLK: drive even bits (D0, D2, D4, D6, D8) via NBA
             pclk_d <= PCLK;
             if (PCLK && !pclk_d) begin
-                // Start of new 10-bit word synchronized to PCLK rising edge
                 shift_reg <= {D9, D8, D7, D6, D5, D4, D3, D2, D1, D0};
                 Q         <= D0;
                 bit_pair  <= 3'd0;
@@ -83,14 +82,8 @@ module OSER10 #(
                     end
                 endcase
             end
-        end
-    end
-
-    // Emit odd bits (D1, D3, D5, D7, D9) on negedge FCLK
-    always @(negedge FCLK or posedge RESET) begin
-        if (RESET) begin
-            Q <= 1'b0;
         end else begin
+            // Falling edge of FCLK: drive odd bits (D1, D3, D5, D7, D9) via NBA
             case (bit_pair)
                 3'd0: Q <= shift_reg[1];
                 3'd1: Q <= shift_reg[3];

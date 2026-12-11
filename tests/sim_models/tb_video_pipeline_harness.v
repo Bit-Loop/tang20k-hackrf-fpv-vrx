@@ -180,22 +180,23 @@ module tb_video_pipeline_harness (
     // =========================================================================
     // Physical 135 MHz DDR Differential TMDS Deserializer (Verification Probe)
     // Samples tmds_clk_p/n and tmds_d_p/n[2:0] on BOTH edges of ser_clk.
+    // Separate even/odd shift registers avoid MULTIDRIVEN issues in Verilator.
     // =========================================================================
-    reg [9:0] sh_clk, sh_c0, sh_c1, sh_c2;
+    reg [4:0] ev_clk, ev_c0, ev_c1, ev_c2;
+    reg [3:0] od_clk, od_c0, od_c1, od_c2;
     reg [2:0] pair_idx;
-    reg       pclk_d1, pclk_d2;
+    reg       pclk_at_pos;
+    reg       start_word_at_pos;
     reg       word_armed;
 
-    // Sample even bits (D0, D2, D4, D6, D8) just after posedge ser_clk (on negedge ser_clk)
-    // and odd bits (D1, D3, D5, D7, D9) just after negedge ser_clk (on next posedge ser_clk).
+    // Sample even bits (D0, D2, D4, D6, D8) on negedge ser_clk (while FCLK=1 drove q_pos)
     always @(negedge ser_clk or negedge rst_n) begin
         if (!rst_n) begin
-            sh_clk        <= 10'd0;
-            sh_c0         <= 10'd0;
-            sh_c1         <= 10'd0;
-            sh_c2         <= 10'd0;
+            ev_clk        <= 5'd0;
+            ev_c0         <= 5'd0;
+            ev_c1         <= 5'd0;
+            ev_c2         <= 5'd0;
             pair_idx      <= 3'd0;
-            pclk_d1       <= 1'b0;
             word_armed    <= 1'b0;
             diff_pair_err <= 1'b0;
         end else begin
@@ -205,50 +206,59 @@ module tb_video_pipeline_harness (
                 (tmds_d_p[2] === tmds_d_n[2]))
                 diff_pair_err <= 1'b1;
 
-            pclk_d1 <= pix_clk;
-            if (pix_clk && !pclk_d1) begin
-                // OSER10 drove D0 on the posedge right before this negedge
-                sh_clk[0]  <= tmds_clk_p;
-                sh_c0[0]   <= tmds_d_p[0];
-                sh_c1[0]   <= tmds_d_p[1];
-                sh_c2[0]   <= tmds_d_p[2];
+            if (start_word_at_pos) begin
+                // OSER10 drove D0 on the posedge ser_clk immediately preceding this negedge
+                ev_clk[0]  <= tmds_clk_p;
+                ev_c0[0]   <= tmds_d_p[0];
+                ev_c1[0]   <= tmds_d_p[1];
+                ev_c2[0]   <= tmds_d_p[2];
                 pair_idx   <= 3'd1;
                 word_armed <= 1'b1;
             end else if (word_armed) begin
                 case (pair_idx)
-                    3'd1: begin sh_clk[2] <= tmds_clk_p; sh_c0[2] <= tmds_d_p[0]; sh_c1[2] <= tmds_d_p[1]; sh_c2[2] <= tmds_d_p[2]; pair_idx <= 3'd2; end
-                    3'd2: begin sh_clk[4] <= tmds_clk_p; sh_c0[4] <= tmds_d_p[0]; sh_c1[4] <= tmds_d_p[1]; sh_c2[4] <= tmds_d_p[2]; pair_idx <= 3'd3; end
-                    3'd3: begin sh_clk[6] <= tmds_clk_p; sh_c0[6] <= tmds_d_p[0]; sh_c1[6] <= tmds_d_p[1]; sh_c2[6] <= tmds_d_p[2]; pair_idx <= 3'd4; end
-                    3'd4: begin sh_clk[8] <= tmds_clk_p; sh_c0[8] <= tmds_d_p[0]; sh_c1[8] <= tmds_d_p[1]; sh_c2[8] <= tmds_d_p[2]; pair_idx <= 3'd5; end
+                    3'd1: begin ev_clk[1] <= tmds_clk_p; ev_c0[1] <= tmds_d_p[0]; ev_c1[1] <= tmds_d_p[1]; ev_c2[1] <= tmds_d_p[2]; pair_idx <= 3'd2; end
+                    3'd2: begin ev_clk[2] <= tmds_clk_p; ev_c0[2] <= tmds_d_p[0]; ev_c1[2] <= tmds_d_p[1]; ev_c2[2] <= tmds_d_p[2]; pair_idx <= 3'd3; end
+                    3'd3: begin ev_clk[3] <= tmds_clk_p; ev_c0[3] <= tmds_d_p[0]; ev_c1[3] <= tmds_d_p[1]; ev_c2[3] <= tmds_d_p[2]; pair_idx <= 3'd4; end
+                    3'd4: begin ev_clk[4] <= tmds_clk_p; ev_c0[4] <= tmds_d_p[0]; ev_c1[4] <= tmds_d_p[1]; ev_c2[4] <= tmds_d_p[2]; pair_idx <= 3'd5; end
                     default: ;
                 endcase
             end
         end
     end
 
+    // Sample odd bits (D1, D3, D5, D7, D9) on posedge ser_clk (while FCLK=0 drove q_neg)
     always @(posedge ser_clk or negedge rst_n) begin
         if (!rst_n) begin
-            rx_tmds_clk_sym <= 10'd0;
-            rx_tmds_ch0_sym <= 10'd0;
-            rx_tmds_ch1_sym <= 10'd0;
-            rx_tmds_ch2_sym <= 10'd0;
-            rx_tmds_valid   <= 1'b0;
-        end else if (word_armed) begin
-            case (pair_idx)
-                3'd1: begin sh_clk[1] <= tmds_clk_p; sh_c0[1] <= tmds_d_p[0]; sh_c1[1] <= tmds_d_p[1]; sh_c2[1] <= tmds_d_p[2]; end
-                3'd2: begin sh_clk[3] <= tmds_clk_p; sh_c0[3] <= tmds_d_p[0]; sh_c1[3] <= tmds_d_p[1]; sh_c2[3] <= tmds_d_p[2]; end
-                3'd3: begin sh_clk[5] <= tmds_clk_p; sh_c0[5] <= tmds_d_p[0]; sh_c1[5] <= tmds_d_p[1]; sh_c2[5] <= tmds_d_p[2]; end
-                3'd4: begin sh_clk[7] <= tmds_clk_p; sh_c0[7] <= tmds_d_p[0]; sh_c1[7] <= tmds_d_p[1]; sh_c2[7] <= tmds_d_p[2]; end
-                3'd5: begin
-                    // Final bit D9 captured! Emit full 10-bit deserialized TMDS symbols!
-                    rx_tmds_clk_sym <= {tmds_clk_p, sh_clk[8:0]};
-                    rx_tmds_ch0_sym <= {tmds_d_p[0], sh_c0[8:0]};
-                    rx_tmds_ch1_sym <= {tmds_d_p[1], sh_c1[8:0]};
-                    rx_tmds_ch2_sym <= {tmds_d_p[2], sh_c2[8:0]};
-                    rx_tmds_valid   <= 1'b1;
-                end
-                default: ;
-            endcase
+            pclk_at_pos       <= 1'b0;
+            start_word_at_pos <= 1'b0;
+            od_clk            <= 4'd0;
+            od_c0             <= 4'd0;
+            od_c1             <= 4'd0;
+            od_c2             <= 4'd0;
+            rx_tmds_clk_sym   <= 10'd0;
+            rx_tmds_ch0_sym   <= 10'd0;
+            rx_tmds_ch1_sym   <= 10'd0;
+            rx_tmds_ch2_sym   <= 10'd0;
+            rx_tmds_valid     <= 1'b0;
+        end else begin
+            pclk_at_pos       <= pix_clk;
+            start_word_at_pos <= (pix_clk && !pclk_at_pos);
+            if (word_armed) begin
+                case (pair_idx)
+                    3'd1: begin od_clk[0] <= tmds_clk_p; od_c0[0] <= tmds_d_p[0]; od_c1[0] <= tmds_d_p[1]; od_c2[0] <= tmds_d_p[2]; end
+                    3'd2: begin od_clk[1] <= tmds_clk_p; od_c0[1] <= tmds_d_p[0]; od_c1[1] <= tmds_d_p[1]; od_c2[1] <= tmds_d_p[2]; end
+                    3'd3: begin od_clk[2] <= tmds_clk_p; od_c0[2] <= tmds_d_p[0]; od_c1[2] <= tmds_d_p[1]; od_c2[2] <= tmds_d_p[2]; end
+                    3'd4: begin od_clk[3] <= tmds_clk_p; od_c0[3] <= tmds_d_p[0]; od_c1[3] <= tmds_d_p[1]; od_c2[3] <= tmds_d_p[2]; end
+                    3'd5: begin
+                        rx_tmds_clk_sym <= {tmds_clk_p,  ev_clk[4], od_clk[3], ev_clk[3], od_clk[2], ev_clk[2], od_clk[1], ev_clk[1], od_clk[0], ev_clk[0]};
+                        rx_tmds_ch0_sym <= {tmds_d_p[0], ev_c0[4],  od_c0[3],  ev_c0[3],  od_c0[2],  ev_c0[2],  od_c0[1],  ev_c0[1],  od_c0[0],  ev_c0[0]};
+                        rx_tmds_ch1_sym <= {tmds_d_p[1], ev_c1[4],  od_c1[3],  ev_c1[3],  od_c1[2],  ev_c1[2],  od_c1[1],  ev_c1[1],  od_c1[0],  ev_c1[0]};
+                        rx_tmds_ch2_sym <= {tmds_d_p[2], ev_c2[4],  od_c2[3],  ev_c2[3],  od_c2[2],  ev_c2[2],  od_c2[1],  ev_c2[1],  od_c2[0],  ev_c2[0]};
+                        rx_tmds_valid   <= 1'b1;
+                    end
+                    default: ;
+                endcase
+            end
         end
     end
 

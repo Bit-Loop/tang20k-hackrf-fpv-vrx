@@ -126,22 +126,24 @@ async def cocotb_full_iq_to_hdmi_tmds_frame_and_jitter(dut):
         await RisingEdge(dut.ser_clk)
     dut.rst_n.value = 1
 
-    # Build 2 complete NTSC fields (524 lines = 33.3 ms):
-    #   Field 0 (lines 0..261): Clean SMPTE bars + OSD glyphs (for settling + full 720x480 PNG decode & PSNR!)
-    #   Field 1 (lines 262..523): Contains a sudden brightness step marker (for exact IQ->TMDS latency measurement)
-    #                             followed by a -3 dB SNR static burst & total RF snow dropout (for 0-jitter proof!)
+    # Build 2.45 NTSC fields (~640 lines = 40.7 ms):
+    #   Field 0 (262 lines): Settling SMPTE bars (locks DC blocker, AGC, and flywheel sync -> [LOCK]!)
+    #   Field 1 (262 lines): Clean SMPTE bars + Betaflight OSD (aligned to HDMI Frame 1 for 720x480 PNG + PSNR!)
+    #   Field 2 (116 lines): Black -> sudden white latency probe -> -3 dB SNR static burst -> total RF snow dropout!
+    # Roll each NTSC field so active line 0 aligns with HDMI v_cnt=0 (VBI sits in HDMI vertical blanking 480..524)
     ref_field = render_smpte_osd_image(720, 240, add_osd=True)
-    comp_f0, _, meta = generate_composite_video("NTSC", num_lines=262, add_osd=True, luma_image=ref_field)
+    comp_std, _, meta = generate_composite_video("NTSC", num_lines=262, add_osd=True, luma_image=ref_field)
+    vbi_samp = int(round((meta["v_sync_lines"] + meta["v_bporch_lines"]) * meta["samples_per_line"]))
+    comp_field_aligned = np.concatenate([comp_std[vbi_samp:], comp_std[:vbi_samp]])
 
-    # Field 1: first 150 lines black -> then step to full white at line 150 (latency probe),
-    # then lines 180..261 heavy -3 dB SNR static / pure snow
-    f1_img = np.zeros((240, 720), dtype=np.uint8)
-    f1_img[120:, :] = 255
-    comp_f1, _, _ = generate_composite_video("NTSC", num_lines=262, add_osd=False, luma_image=f1_img)
+    # Field 2: lines 0..24 black -> lines 25..49 full white (latency step probe!), then static & RF blackout snow
+    f2_img = np.zeros((240, 720), dtype=np.uint8)
+    f2_img[25:70, :] = 255
+    comp_f2_full, _, _ = generate_composite_video("NTSC", num_lines=262, add_osd=False, luma_image=f2_img)
+    comp_f2_aligned = np.concatenate([comp_f2_full[vbi_samp:], comp_f2_full[:vbi_samp]])
+    comp_f2 = comp_f2_aligned[: int(round(120 * meta["samples_per_line"]))]
 
-    # Prepend 30 settling lines of SMPTE bars so DC blocker, AGC, and flywheel sync are 100% locked
-    # right when HDMI active frame 0 begins!
-    comp_all = np.concatenate([comp_f0, comp_f1])
+    comp_all = np.concatenate([comp_field_aligned, comp_field_aligned, comp_f2])
     i8_all, q8_all = modulate_wideband_fm_iq(
         comp_all,
         dc_spike=14.0 - 10.0j,
@@ -151,25 +153,24 @@ async def cocotb_full_iq_to_hdmi_tmds_frame_and_jitter(dut):
         seed=2026,
     )
 
-    # Corrupt last 70 lines of Field 1 into -3 dB SNR heavy static burst + pure RF noise (snow!)
+    # Corrupt Field 2 lines 55..119 into -3 dB SNR heavy static burst + pure RF noise (snow!)
     rng = np.random.default_rng(77)
     spl_iq = int(round(meta["samples_per_line"] * 2))  # 1271 IQ samples/line @ 20 MSPS
-    noise_start_iq = (262 + 190) * spl_iq
-    noise_mid_iq = (262 + 215) * spl_iq
-    # Segment A (25 lines): -3 dB SNR heavy static burst
+    noise_start_iq = (524 + 55) * spl_iq
+    noise_mid_iq = (524 + 80) * spl_iq
     sig_seg = i8_all[noise_start_iq:noise_mid_iq].astype(np.float64) + 1j * q8_all[noise_start_iq:noise_mid_iq].astype(np.float64)
     p_sig = float(np.mean(np.abs(sig_seg) ** 2))
     sigma_n = np.sqrt(p_sig * (10.0 ** (3.0 / 10.0)) / 2.0)
     noisy_seg = sig_seg + sigma_n * (rng.standard_normal(len(sig_seg)) + 1j * rng.standard_normal(len(sig_seg)))
     i8_all[noise_start_iq:noise_mid_iq] = np.clip(np.round(noisy_seg.real), -128, 127).astype(np.int8)
     q8_all[noise_start_iq:noise_mid_iq] = np.clip(np.round(noisy_seg.imag), -128, 127).astype(np.int8)
-    # Segment B (rest of Field 1): pure RF noise (complete signal loss -> analog snow!)
+    # Segment B (lines 80..119): pure RF noise (complete signal loss -> analog snow!)
     rem_len = len(i8_all) - noise_mid_iq
     i8_all[noise_mid_iq:] = np.clip(np.round(rng.normal(0, 40, rem_len)), -128, 127).astype(np.int8)
     q8_all[noise_mid_iq:] = np.clip(np.round(rng.normal(0, 40, rem_len)), -128, 127).astype(np.int8)
 
-    # Latency step index in IQ stream: Field 1 active line 120 -> Field 1 line (18 + 120) = line 138
-    step_iq_idx = (262 + 18 + 120) * spl_iq
+    # Latency step index in IQ stream: Field 2 active line 25 (transitions from black -> full white)
+    step_iq_idx = (524 + 25) * spl_iq
     step_iq_time_ns: list[float] = []
     step_hdmi_time_ns: list[float] = []
 
@@ -189,9 +190,10 @@ async def cocotb_full_iq_to_hdmi_tmds_frame_and_jitter(dut):
 
     cocotb.start_soon(drive_iq())
 
-    # Capture 27 MHz deserialized TMDS symbols for 2 complete HDMI frames (720x480p60)
-    # Frame 0: Decode full 720x480 RGB image directly from physical TMDS DDR pins!
-    # Frame 1: Measure exact IQ->TMDS step latency & verify 0-pixel-clock HSYNC/VSYNC/DE jitter during static/snow!
+    # Capture 27 MHz deserialized TMDS symbols across ~2.45 HDMI frames (720x480p60):
+    #   Frame 0: warm-up & lock
+    #   Frame 1: decode full 720x480 RGB image directly from physical TMDS DDR pins (with green [LOCK] OSD!)
+    #   Frame 2: measure exact IQ->TMDS step latency & verify 0-pixel-clock HSYNC/VSYNC/DE jitter during static/snow!
     frame_rgb = np.zeros((480, 720, 3), dtype=np.uint8)
     hsync_fall_pix: list[int] = []
     vsync_fall_pix: list[int] = []
@@ -207,15 +209,14 @@ async def cocotb_full_iq_to_hdmi_tmds_frame_and_jitter(dut):
     frame_active_y = -1
     frame_active_x = 0
     tmds_clk_errors = 0
-    snow_pixels_seen: list[int] = []
+    snow_pixels_seen: list[tuple[int, int, int]] = []
 
-    # Run until ~2.05 frames (~920,000 pixel clocks) or IQ finishes
-    max_pix = 920_000
+    max_pix = 1_150_000
     while pix_cnt < max_pix and not iq_done:
         await RisingEdge(dut.pix_clk)
         pix_cnt += 1
 
-        if int(dut.rx_tmds_valid.value) == 0:
+        if int(dut.rx_tmds_valid.value) == 0 or pix_cnt < 12:
             continue
 
         # Verify TMDS clock channel serializes exact 10'b0000011111 pattern
@@ -260,19 +261,19 @@ async def cocotb_full_iq_to_hdmi_tmds_frame_and_jitter(dut):
 
         if de == 1:
             r_px, g_px, b_px = val2, val1, val0
-            # Record Frame 0 (first complete active frame!) directly from decoded TMDS!
-            if vsync_count == 0 and 0 <= frame_active_y < 480 and 0 <= frame_active_x < 720:
+            # Record Frame 1 (fully locked steady-state active frame!) directly from decoded TMDS!
+            if vsync_count == 1 and 0 <= frame_active_y < 480 and 0 <= frame_active_x < 720:
                 frame_rgb[frame_active_y, frame_active_x, 0] = r_px
                 frame_rgb[frame_active_y, frame_active_x, 1] = g_px
                 frame_rgb[frame_active_y, frame_active_x, 2] = b_px
 
-            # Measure latency from IQ white-step to decoded TMDS pixel jumping > 180 (outside OSD y>=40)
+            # Measure latency from IQ white-step (Frame 2 line 25 -> y~50) to decoded TMDS pixel jumping > 180
             if step_iq_time_ns and not step_hdmi_time_ns and frame_active_y >= 40 and 100 <= frame_active_x <= 600:
                 if g_px > 180:
                     step_hdmi_time_ns.append(cocotb.utils.get_sim_time("ns"))
 
-            # During pure RF snow at end of Field 1, record pixel luma to prove live analog snow (NOT blue screen!)
-            if vsync_count >= 1 and frame_active_y >= 400 and 100 <= frame_active_x < 300:
+            # During pure RF snow at end of Field 2 (y >= 170 in Frame 2), prove live analog snow (NOT blue screen!)
+            if vsync_count >= 2 and frame_active_y >= 170 and 100 <= frame_active_x < 300:
                 snow_pixels_seen.append((r_px, g_px, b_px))
 
         prev_hs = hs
